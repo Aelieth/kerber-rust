@@ -10,16 +10,39 @@ use crate::store::{
     KDB_REQUIRES_PWCHANGE, KDB_SUPPORT_DESMD5,
 };
 
-#[derive(Debug, Clone)]
-pub(crate) struct AclSyntaxError {
-    pub(crate) lineno: usize,
-    pub(crate) line: Vec<u8>,
-    pub(crate) message: Option<String>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AclSyntaxError {
+    lineno: usize,
+    last_lineno: usize,
+    line: Vec<u8>,
+    message: Option<String>,
 }
 
 impl AclSyntaxError {
+    #[must_use]
+    pub fn lineno(&self) -> usize {
+        self.lineno
+    }
+
+    #[must_use]
+    pub fn last_lineno(&self) -> usize {
+        self.last_lineno
+    }
+
+    #[must_use]
+    pub fn line(&self) -> &[u8] {
+        &self.line
+    }
+
+    #[must_use]
+    pub fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+
     // MIT: `load_acl_file` (auth_acl.c:417-423)
-    pub(crate) fn located(&self, fname: &str) -> String {
+    #[must_use]
+    pub fn located(&self, fname: &str) -> String {
         let shown = String::from_utf8_lossy(&self.line[..self.line.len().min(10)]);
         let at = format!("syntax error at line {} <{shown}...>", self.lineno);
         if fname.is_empty() {
@@ -29,6 +52,17 @@ impl AclSyntaxError {
         }
     }
 }
+
+impl std::fmt::Display for AclSyntaxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.message {
+            Some(m) => f.write_str(m),
+            None => f.write_str(&self.located("")),
+        }
+    }
+}
+
+impl std::error::Error for AclSyntaxError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdminOp {
@@ -211,38 +245,24 @@ impl Acl {
     }
 
     pub fn parse_bytes_with_realm(bytes: &[u8], default_realm: &str) -> Result<Self, Error> {
-        Self::parse_located(bytes, default_realm, "").map_err(|e| {
-            let located = e.located("");
-            Error::AclParse(e.message.unwrap_or(located))
-        })
+        Self::parse_located(bytes, default_realm, "").map_err(|e| Error::AclParse(e.to_string()))
     }
 
-    pub(crate) fn parse_located(
+    pub fn parse_located(
         bytes: &[u8],
         default_realm: &str,
         fname: &str,
     ) -> Result<Self, AclSyntaxError> {
-        let mut entries = Vec::new();
-        for (lineno, line) in acl_lines(bytes) {
-            let Ok(text) = std::str::from_utf8(&line) else {
-                return Err(AclSyntaxError {
-                    lineno,
-                    line,
-                    message: None,
-                });
-            };
-            match parse_line(text, default_realm, fname) {
-                Ok(entry) => entries.push(entry),
-                Err(message) => {
-                    return Err(AclSyntaxError {
-                        lineno,
-                        line,
-                        message,
-                    });
-                }
-            }
-        }
+        let entries = parse_entries(bytes, default_realm, fname).collect::<Result<_, _>>()?;
         Ok(Self { entries })
+    }
+
+    /// Empty exactly when `parse_located` succeeds.
+    #[must_use]
+    pub fn check_all(bytes: &[u8], default_realm: &str) -> Vec<AclSyntaxError> {
+        parse_entries(bytes, default_realm, "")
+            .filter_map(Result::err)
+            .collect()
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -469,19 +489,40 @@ struct WildState {
     backref: Vec<Vec<u8>>,
 }
 
+fn parse_entries<'a>(
+    bytes: &[u8],
+    default_realm: &'a str,
+    fname: &'a str,
+) -> impl Iterator<Item = Result<AclEntry, AclSyntaxError>> + 'a {
+    acl_lines(bytes)
+        .into_iter()
+        .map(move |(lineno, last_lineno, line)| {
+            let parsed = std::str::from_utf8(&line)
+                .map_err(|_| None)
+                .and_then(|text| parse_line(text, default_realm, fname));
+            parsed.map_err(|message| AclSyntaxError {
+                lineno,
+                last_lineno,
+                line,
+                message,
+            })
+        })
+}
+
 // MIT: `get_line` (auth_acl.c:102-153)
 /// A NUL ends a 127-byte read, and a # line ending in \ swallows the next.
-fn acl_lines(bytes: &[u8]) -> Vec<(usize, Vec<u8>)> {
+fn acl_lines(bytes: &[u8]) -> Vec<(usize, usize, Vec<u8>)> {
     const READ: usize = 127;
     let mut out = Vec::new();
     let mut rest = bytes;
     let mut lineno = 1;
     let mut incr = 0;
+    let mut open = false;
     let mut buf: Vec<u8> = Vec::new();
     loop {
         if rest.is_empty() {
             if buf.first().is_some_and(|&b| b != b'#') {
-                out.push((lineno, buf));
+                out.push((lineno, lineno + incr + usize::from(open) - 1, buf));
             }
             return out;
         }
@@ -493,7 +534,8 @@ fn acl_lines(bytes: &[u8]) -> Vec<(usize, Vec<u8>)> {
         let read = &rest[..n];
         rest = &rest[n..];
         buf.extend_from_slice(read.split(|&b| b == 0).next().unwrap_or_default());
-        if buf.last() != Some(&b'\n') {
+        open = buf.last() != Some(&b'\n');
+        if open {
             continue;
         }
         incr += 1;
@@ -505,7 +547,7 @@ fn acl_lines(bytes: &[u8]) -> Vec<(usize, Vec<u8>)> {
             incr = 0;
             buf.clear();
         } else {
-            out.push((lineno, std::mem::take(&mut buf)));
+            out.push((lineno, lineno + incr - 1, std::mem::take(&mut buf)));
             lineno += incr;
             incr = 0;
         }
@@ -928,6 +970,29 @@ mod tests {
         assert!(Acl::parse("admin@KERBER.TEST a\\").is_err());
         let long = format!("{}@KERBER.TEST i\nadmin@KERBER.TEST a\n", "p".repeat(200));
         assert_eq!(Acl::parse(&long).unwrap().entries.len(), 2);
+    }
+
+    #[test]
+    fn acl_check_all_skips_bad_lines_and_agrees_with_parse_located() {
+        let text = b"# c\nok@R a\n\nbad@R Z\nx@R \\\n Q\nok2@R i";
+        let spans: Vec<_> = Acl::check_all(text, "R")
+            .iter()
+            .map(|e| (e.lineno(), e.last_lineno()))
+            .collect();
+        assert_eq!(spans, [(4, 4), (5, 6)]);
+        for t in [
+            &text[..],
+            b"ok@R a\n",
+            b"",
+            b"a@R \\\n",
+            b"\xff@R a\n",
+            b"a@R a\0x\nb@R i\n",
+            b"a@R a\r\n",
+            b"a@R a *@R -nope\n",
+        ] {
+            let first = Acl::parse_located(t, "R", "").err();
+            assert_eq!(Acl::check_all(t, "R").first(), first.as_ref());
+        }
     }
 
     #[test]

@@ -36,7 +36,7 @@ mod store;
 pub mod testrealm;
 mod ulog;
 
-pub use acl::{Acl, AdminOp, Restrictions, kadmin_flagspec};
+pub use acl::{Acl, AclSyntaxError, AdminOp, Restrictions, kadmin_flagspec};
 pub use ad::{
     PacTicket, decrypt_ticket_part, pac_from_ticket_part, should_have_ticket_signature, sign_pac,
     sign_reply_pac, ticket_checksum_der, verify_pac, verify_pac_signatures, wrap_win2k_pac,
@@ -226,7 +226,7 @@ pub fn acl_for_store(realm: &str, acl_file: Option<&std::path::Path>) -> Result<
     };
     Acl::parse_located(&bytes, realm, &fname).map_err(|e| {
         let located = e.located(&fname);
-        let logged = e.message.map(|m| format!("{m}\n")).unwrap_or_default();
+        let logged = e.message().map(|m| format!("{m}\n")).unwrap_or_default();
         Error::AclParse(format!(
             "{logged}{located}\n{located} while initializing ACL file, aborting"
         ))
