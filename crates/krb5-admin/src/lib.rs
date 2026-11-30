@@ -24,10 +24,10 @@ pub use getdate::{DateError, get_date_rel, parse_date, parse_interval};
 #[doc(hidden)]
 pub use kadm5::serve_kadm5_conn;
 pub use kadm5::{
-    Decision, IncrReply, IpropClient, IpropResync, Kadm5Auth, Kadm5AuthConfig, Kadm5RpcSession,
-    Programs, RpcCtx, RpcFailure, RpcPeer, UnhandledRpc, acceptor_names_served, changepw_acceptor,
-    check_auth_gssapi_names, check_iprop_rpcsec_auth, check_rpcsec_auth, glob_pattern_ok,
-    kadm5_handle_rpc, kdb_rd_req,
+    AclSlot, Decision, IncrReply, IpropClient, IpropResync, Kadm5Auth, Kadm5AuthConfig,
+    Kadm5RpcSession, Programs, RpcCtx, RpcFailure, RpcPeer, UnhandledRpc, acceptor_names_served,
+    changepw_acceptor, check_auth_gssapi_names, check_iprop_rpcsec_auth, check_rpcsec_auth,
+    glob_pattern_ok, kadm5_handle_rpc, kdb_rd_req,
 };
 pub use kadmin_cli::{kadmin_local_main, kadmin_main, ss_parse};
 #[cfg(feature = "daemon")]

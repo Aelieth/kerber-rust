@@ -10,7 +10,7 @@ use krb5_protocol::{AcceptorConfig, ReplayCache};
 use zeroize::Zeroizing;
 
 use super::auth::{Agss, AgssAuth, RpcsecGss, agss_dispatch, handle_rpcsec_gss, svcauth_gssapi};
-use super::auth_plugin::Kadm5AuthConfig;
+use super::auth_plugin::{AuthCell, Kadm5AuthConfig, snapshot};
 use super::codes::{
     AUTH_BADCRED, AUTH_REJECTEDCRED, AUTH_TOOWEAK, FLAVOR_AUTH_GSSAPI, FLAVOR_GSS, FLAVOR_NONE,
     FLAVOR_UNIX, IPROP_PROG, IPROP_VERS, KADM_PROG, KADM_VERS, LAST_FRAG, MAX_AUTH_BYTES,
@@ -61,7 +61,7 @@ pub fn serve_kadm5_conn(
     let peer = RpcPeer::new(stream.peer_addr().ok(), stream.local_addr().ok());
     let mut conn = Kadm5Conn::new(
         store,
-        authcfg,
+        Arc::new(std::sync::RwLock::new(authcfg)),
         expected_realm,
         rcache,
         conf,
@@ -128,7 +128,7 @@ pub(super) fn sockaddr_in_addr(a: &SocketAddr) -> [u8; 4] {
 
 pub(crate) struct Kadm5Conn {
     store: SharedStore,
-    authcfg: Arc<Kadm5AuthConfig>,
+    authcfg: AuthCell,
     realm: String,
     rcache: ReplayCache,
     conf: Arc<AcceptorConfig>,
@@ -143,7 +143,7 @@ impl Kadm5Conn {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         store: SharedStore,
-        authcfg: Arc<Kadm5AuthConfig>,
+        authcfg: AuthCell,
         realm: String,
         rcache: ReplayCache,
         conf: Arc<AcceptorConfig>,
@@ -167,9 +167,10 @@ impl Kadm5Conn {
     }
 
     fn handle(&mut self, rec: &[u8]) -> Result<Vec<u8>, Error> {
+        let authcfg = snapshot(&self.authcfg);
         let ctx = RpcCtx {
             store: &self.store,
-            authcfg: &self.authcfg,
+            authcfg: &authcfg,
             expected_realm: &self.realm,
             conf: &self.conf,
             programs: self.programs,

@@ -21,7 +21,8 @@ pub use acceptor::{acceptor_names_served, kdb_rd_req};
 pub use auth::{
     changepw_acceptor, check_auth_gssapi_names, check_iprop_rpcsec_auth, check_rpcsec_auth,
 };
-pub use auth_plugin::{Decision, Kadm5Auth, Kadm5AuthConfig};
+pub use auth_plugin::{AclSlot, Decision, Kadm5Auth, Kadm5AuthConfig};
+pub(crate) use auth_plugin::{AuthCell, snapshot};
 pub(crate) use client_conn::{AdminTicket, AuthFlavours, Kadm5Client, PrincView, TlView};
 pub(crate) use codes::{
     EINVAL, KADM5_BAD_PASSWORD, KADM5_CANT_RESOLVE, KADM5_GSS_ERROR,

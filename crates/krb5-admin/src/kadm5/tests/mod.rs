@@ -732,6 +732,8 @@ fn seed_master_key(store: &krb5_kdc::SharedDump) {
     g.persist_paths = Some((db, stash));
 }
 
+#[cfg(feature = "test-hooks")]
+mod acl_swap;
 mod auth_gssapi;
 mod changepw;
 mod framing;
