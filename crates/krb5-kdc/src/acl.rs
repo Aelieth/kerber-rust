@@ -203,20 +203,59 @@ pub fn principal_flags_spec(spec: &str) -> (u32, bool) {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AclEntry {
-    pub(crate) principal: String,
-    pub(crate) add: bool,
-    pub(crate) delete: bool,
-    pub(crate) inquire: bool,
-    pub(crate) extract: bool,
-    pub(crate) changepw: bool,
-    pub(crate) modify: bool,
-    pub(crate) setkey: bool,
-    pub(crate) list: bool,
-    pub(crate) propagate: bool,
+pub struct AclEntry {
+    lineno: usize,
+    last_lineno: usize,
+    client_text: String,
+    ops_text: String,
+    target_text: Option<String>,
+    restrictions_text: Option<String>,
+    grants: u16,
     client: Option<PrincPat>,
     target: Option<PrincPat>,
-    pub(crate) restrictions: Option<Restrictions>,
+    restrictions: Option<Restrictions>,
+}
+
+impl AclEntry {
+    #[must_use]
+    pub fn lineno(&self) -> usize {
+        self.lineno
+    }
+
+    #[must_use]
+    pub fn last_lineno(&self) -> usize {
+        self.last_lineno
+    }
+
+    #[must_use]
+    pub fn client(&self) -> &str {
+        &self.client_text
+    }
+
+    #[must_use]
+    pub fn ops(&self) -> &str {
+        &self.ops_text
+    }
+
+    #[must_use]
+    pub fn target(&self) -> Option<&str> {
+        self.target_text.as_deref()
+    }
+
+    #[must_use]
+    pub fn restrictions_text(&self) -> Option<&str> {
+        self.restrictions_text.as_deref()
+    }
+
+    #[must_use]
+    pub fn restrictions(&self) -> Option<&Restrictions> {
+        self.restrictions.as_ref()
+    }
+
+    #[must_use]
+    pub fn permits(&self, op: AdminOp) -> bool {
+        self.grants & op_bit(op) != 0
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -267,20 +306,17 @@ impl Acl {
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn allow_admin(admin: impl Into<String>) -> Result<Self, Error> {
-        let principal = admin.into();
-        let client = Some(parse_princ_pat(&principal)?);
+        let client_text = admin.into();
+        let client = Some(parse_princ_pat(&client_text)?);
         Ok(Self {
             entries: vec![AclEntry {
-                principal,
-                add: true,
-                delete: true,
-                inquire: true,
-                extract: true,
-                changepw: true,
-                modify: true,
-                setkey: true,
-                list: true,
-                propagate: true,
+                lineno: 1,
+                last_lineno: 1,
+                client_text,
+                ops_text: "*e".to_owned(),
+                target_text: None,
+                restrictions_text: None,
+                grants: ALL_OPS,
                 client,
                 target: None,
                 restrictions: None,
@@ -291,7 +327,7 @@ impl Acl {
     // MIT: `acl_check` (kadmin/server/auth_acl.c)
     #[must_use]
     pub fn allows(&self, actor: &str, op: AdminOp, target: Option<&str>) -> bool {
-        self.find(actor, target).is_some_and(|e| op_allowed(e, op))
+        self.deciding(actor, target).is_some_and(|e| e.permits(op))
     }
 
     /// A target that isn't UTF-8, matched by its bytes.
@@ -305,7 +341,7 @@ impl Acl {
     ) -> bool {
         let pat = PrincPat::of_name(target, realm);
         self.find_pat(actor, Some(&pat))
-            .is_some_and(|e| op_allowed(e, op))
+            .is_some_and(|e| e.permits(op))
     }
 
     #[must_use]
@@ -367,7 +403,7 @@ impl Acl {
         self.check(actor, AdminOp::Delete, Some(src))?;
         self.check(actor, AdminOp::Create, Some(dest))?;
         if self
-            .find(actor, Some(dest))
+            .deciding(actor, Some(dest))
             .is_some_and(|e| e.restrictions.is_some())
         {
             return deny(actor, AdminOp::Create);
@@ -380,7 +416,7 @@ impl Acl {
     pub fn check_addalias(&self, actor: &str, alias: &str, target: &str) -> Result<(), Error> {
         self.check(actor, AdminOp::Create, Some(alias))?;
         if self
-            .find(actor, Some(alias))
+            .deciding(actor, Some(alias))
             .is_some_and(|e| e.restrictions.is_some())
         {
             return deny(actor, AdminOp::Create);
@@ -390,11 +426,18 @@ impl Acl {
 
     #[must_use]
     pub fn restrictions(&self, actor: &str, target: Option<&str>) -> Option<&Restrictions> {
-        self.find(actor, target)
+        self.deciding(actor, target)
             .and_then(|e| e.restrictions.as_ref())
     }
 
-    fn find(&self, actor: &str, target: Option<&str>) -> Option<&AclEntry> {
+    #[must_use]
+    pub fn entries(&self) -> &[AclEntry] {
+        &self.entries
+    }
+
+    // MIT: `find_entry` (auth_acl.c:496-523)
+    #[must_use]
+    pub fn deciding(&self, actor: &str, target: Option<&str>) -> Option<&AclEntry> {
         let target_pat = target.and_then(|t| parse_princ_pat(t).ok());
         self.find_pat(actor, target_pat.as_ref())
     }
@@ -422,17 +465,20 @@ impl Acl {
     }
 }
 
-fn op_allowed(e: &AclEntry, op: AdminOp) -> bool {
+const ALL_OPS: u16 = 0x1ff;
+
+// MIT: `acl_op_table` (auth_acl.c:71-84)
+fn op_bit(op: AdminOp) -> u16 {
     match op {
-        AdminOp::Create => e.add,
-        AdminOp::Delete => e.delete,
-        AdminOp::Inquire => e.inquire,
-        AdminOp::Ktadd | AdminOp::Extract => e.extract,
-        AdminOp::ChangePassword => e.changepw,
-        AdminOp::Modify => e.modify,
-        AdminOp::SetKey => e.setkey,
-        AdminOp::List => e.list,
-        AdminOp::Propagate => e.propagate,
+        AdminOp::Create => 1,
+        AdminOp::Delete => 2,
+        AdminOp::Inquire => 4,
+        AdminOp::Ktadd | AdminOp::Extract => 8,
+        AdminOp::ChangePassword => 16,
+        AdminOp::Modify => 32,
+        AdminOp::SetKey => 64,
+        AdminOp::List => 128,
+        AdminOp::Propagate => 256,
     }
 }
 
@@ -499,7 +545,7 @@ fn parse_entries<'a>(
         .map(move |(lineno, last_lineno, line)| {
             let parsed = std::str::from_utf8(&line)
                 .map_err(|_| None)
-                .and_then(|text| parse_line(text, default_realm, fname));
+                .and_then(|text| parse_line(text, (lineno, last_lineno), default_realm, fname));
             parsed.map_err(|message| AclSyntaxError {
                 lineno,
                 last_lineno,
@@ -556,47 +602,39 @@ fn acl_lines(bytes: &[u8]) -> Vec<(usize, usize, Vec<u8>)> {
 
 // MIT: `parse_line` (auth_acl.c:360-364)
 // MIT: `parse_entry` (auth_acl.c:276-312)
-fn parse_line(line: &str, default_realm: &str, fname: &str) -> Result<AclEntry, Option<String>> {
+fn parse_line(
+    line: &str,
+    (lineno, last_lineno): (usize, usize),
+    default_realm: &str,
+    fname: &str,
+) -> Result<AclEntry, Option<String>> {
     let (client_s, ops, target_s, rs_s) = split_fields(line);
     if client_s.is_empty() || ops.is_empty() {
         return Err(None);
     }
-    let mut add = false;
-    let mut delete = false;
-    let mut inquire = false;
-    let mut extract = false;
-    let mut changepw = false;
-    let mut modify = false;
-    let mut setkey = false;
-    let mut list = false;
-    let mut propagate = false;
+    let mut grants = 0;
     for ch in ops.chars() {
         let rop = ch.to_ascii_lowercase();
-        // An upper-case letter revokes that operation.
-        let grant = rop == ch;
-        match rop {
-            'a' => add = grant,
-            'd' => delete = grant,
-            'i' => inquire = grant,
-            'e' => extract = grant,
-            'c' => changepw = grant,
-            'm' => modify = grant,
-            's' => setkey = grant,
-            'l' => list = grant,
-            'p' => propagate = grant,
-            '*' | 'x' => {
-                add = grant;
-                delete = grant;
-                inquire = grant;
-                changepw = grant;
-                modify = grant;
-                setkey = grant;
-                list = grant;
-                propagate = grant;
-            }
+        let bits = match rop {
+            'a' => op_bit(AdminOp::Create),
+            'd' => op_bit(AdminOp::Delete),
+            'i' => op_bit(AdminOp::Inquire),
+            'e' => op_bit(AdminOp::Extract),
+            'c' => op_bit(AdminOp::ChangePassword),
+            'm' => op_bit(AdminOp::Modify),
+            's' => op_bit(AdminOp::SetKey),
+            'l' => op_bit(AdminOp::List),
+            'p' => op_bit(AdminOp::Propagate),
+            '*' | 'x' => ALL_OPS & !op_bit(AdminOp::Extract),
             _ => {
                 return Err(Some(format!("Unrecognized ACL operation '{ch}' in {line}")));
             }
+        };
+        // An upper-case letter revokes that operation.
+        if rop == ch {
+            grants |= bits;
+        } else {
+            grants &= !bits;
         }
     }
     let client = if client_s == "*" {
@@ -625,16 +663,13 @@ fn parse_line(line: &str, default_realm: &str, fname: &str) -> Result<AclEntry, 
         })?),
     };
     Ok(AclEntry {
-        principal: client_s,
-        add,
-        delete,
-        inquire,
-        extract,
-        changepw,
-        modify,
-        setkey,
-        list,
-        propagate,
+        lineno,
+        last_lineno,
+        client_text: client_s,
+        ops_text: ops,
+        target_text: target_s,
+        restrictions_text: rs_s,
+        grants,
         client,
         target,
         restrictions,
@@ -992,6 +1027,48 @@ mod tests {
         ] {
             let first = Acl::parse_located(t, "R", "").err();
             assert_eq!(Acl::check_all(t, "R").first(), first.as_ref());
+        }
+    }
+
+    #[test]
+    fn acl_entries_keep_text_and_deciding_agrees_with_allows() {
+        use AdminOp as O;
+        let nine = [
+            O::Create,
+            O::Delete,
+            O::Inquire,
+            O::Extract,
+            O::ChangePassword,
+            O::Modify,
+            O::SetKey,
+            O::List,
+            O::Propagate,
+        ];
+        for (ch, op) in "adiecmslp".chars().zip(nine) {
+            let acl = Acl::parse(&format!("u@R {ch}\n")).unwrap();
+            assert_eq!(
+                nine.map(|o| acl.entries()[0].permits(o)),
+                nine.map(|o| o == op)
+            );
+        }
+        for all in ["*", "x"] {
+            let acl = Acl::parse(&format!("u@R {all}\n")).unwrap();
+            let got = nine.map(|o| acl.entries()[0].permits(o));
+            assert_eq!(got, nine.map(|o| o != O::Extract));
+        }
+        let acl =
+            Acl::parse("# c\n*/admin@R i\nu@R aD \\\n */*@R -maxlife 1h\n*@R *e *1@R\n").unwrap();
+        let e = &acl.entries()[1];
+        let text = (e.client(), e.ops(), e.target(), e.restrictions_text());
+        assert_eq!((e.lineno(), e.last_lineno()), (3, 4));
+        assert_eq!(text, ("u@R", "aD", Some("*/*@R"), Some("-maxlife 1h")));
+        for a in ["u@R", "x/admin@R", "v@R", "bad\\"] {
+            for t in [None, Some("u@R"), Some("x/y@R"), Some("v@R"), Some("bad\\")] {
+                for op in nine.into_iter().chain([O::Ktadd]) {
+                    let via = acl.deciding(a, t).is_some_and(|e| e.permits(op));
+                    assert_eq!(acl.allows(a, op, t), via);
+                }
+            }
         }
     }
 
