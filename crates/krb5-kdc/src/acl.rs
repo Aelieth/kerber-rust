@@ -442,6 +442,18 @@ impl Acl {
         self.find_pat(actor, target_pat.as_ref())
     }
 
+    /// Sound, not complete: a missing pair proves nothing.
+    #[must_use]
+    pub fn shadowed(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for (i, b) in self.entries.iter().enumerate() {
+            if let Some(a) = self.entries[..i].iter().find(|a| entry_covers(a, b)) {
+                out.push((b.lineno, a.lineno));
+            }
+        }
+        out
+    }
+
     fn find_pat(&self, actor: &str, target_pat: Option<&PrincPat>) -> Option<&AclEntry> {
         let actor_pat = parse_princ_pat(actor).ok()?;
         for e in &self.entries {
@@ -528,6 +540,36 @@ impl PrincPat {
             realm: realm.to_vec(),
         }
     }
+}
+
+fn entry_covers(a: &AclEntry, b: &AclEntry) -> bool {
+    let client = match (&a.client, &b.client) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(pa), Some(pb)) => pat_covers(pa, pb),
+    };
+    let target = match (&a.target, &b.target) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(pa), Some(pb)) if pa.components.iter().any(|c| is_backref(c)) => {
+            a.client == b.client && pa == pb
+        }
+        (Some(pa), Some(pb)) => pat_covers(pa, pb),
+    };
+    client && target
+}
+
+fn pat_covers(a: &PrincPat, b: &PrincPat) -> bool {
+    a.components.len() == b.components.len()
+        && (a.realm == b"*" || a.realm == b.realm)
+        && a.components
+            .iter()
+            .zip(&b.components)
+            .all(|(x, y)| x == b"*" || x == y)
+}
+
+fn is_backref(c: &[u8]) -> bool {
+    matches!(c, [b'*', b'1'..=b'9'])
 }
 
 #[derive(Default)]
@@ -1067,6 +1109,46 @@ mod tests {
                 for op in nine.into_iter().chain([O::Ktadd]) {
                     let via = acl.deciding(a, t).is_some_and(|e| e.permits(op));
                     assert_eq!(acl.allows(a, op, t), via);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn acl_shadowed_is_sound_and_finds_the_plain_cases() {
+        let acl = Acl::parse(concat!(
+            "# rights\n*/admin@R *\nu@R a\nu@R d\n*@R i u@R\nv@R i *@R\nv@R l x@R\n",
+            "w/*@R c *1@R\nw/*@R m *1@R\nw/x@R m *1@R\n*@* m\nz@Q m\nw/x@R a *@*\n",
+        ))
+        .unwrap();
+        let shadowed = acl.shadowed();
+        assert_eq!(shadowed, [(4, 3), (7, 6), (9, 8), (12, 11)]);
+        let pats = acl
+            .entries
+            .iter()
+            .flat_map(|e| e.client.iter().chain(&e.target));
+        let mut comps = std::collections::BTreeSet::from(["fresh".to_owned()]);
+        let mut realms = std::collections::BTreeSet::from(["OTHER".to_owned()]);
+        for p in pats {
+            comps.extend(
+                p.components
+                    .iter()
+                    .map(|c| String::from_utf8_lossy(c).into_owned()),
+            );
+            realms.insert(String::from_utf8_lossy(&p.realm).into_owned());
+        }
+        let mut names = vec![None];
+        for r in &realms {
+            names.push(Some(format!("f/f/f@{r}")));
+            for c in &comps {
+                names.push(Some(format!("{c}@{r}")));
+                names.extend(comps.iter().map(|d| Some(format!("{c}/{d}@{r}"))));
+            }
+        }
+        for a in names.iter().flatten() {
+            for t in &names {
+                if let Some(e) = acl.deciding(a, t.as_deref()) {
+                    assert!(!shadowed.iter().any(|&(b, _)| b == e.lineno()), "{a} {t:?}");
                 }
             }
         }
