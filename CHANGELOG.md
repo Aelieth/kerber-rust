@@ -16,7 +16,7 @@ any other `###` heading.
 
 ## [Unreleased]
 
-## [1.3.0] - 2026-11-30
+## [1.3.0] - 2026-12-01
 
 ### Security
 
