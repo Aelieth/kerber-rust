@@ -16,6 +16,19 @@ any other `###` heading.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-11-30
+
+### Security
+
+- **crypto.** curve25519-dalek 5.1.0 fixes RUSTSEC-2026-0620 (AVX-512 scalar multiplication) in SPAKE.
+
+### Added
+
+- **kdc.** `AclSyntaxError`, `Acl::parse_located` and `Acl::check_all` give bad ACL lines at their lines.
+- **kdc.** `Acl::entries` and `Acl::deciding` show each ACL line as written and which one decides.
+- **kdc.** `Acl::shadowed` lists ACL lines an earlier line always decides first.
+- **admin.** `Kadmind::acl_slot` replaces an embedded kadmind's ACL live, per request.
+
 ## [1.2.4] - 2026-11-25
 
 ### Added
@@ -4817,7 +4830,8 @@ FULL_RESYNC wait `$ok` printed-not-enforced.
   v2 export, AP-REQ verify, UDP/TCP 88 listener. Gate:
   `scripts/kdc-gate.sh` (MIT `kinit` + `kvno` against the Rust KDC).
 
-[Unreleased]: https://github.com/Aelieth/kerber-rust/compare/v1.2.4...HEAD
+[Unreleased]: https://github.com/Aelieth/kerber-rust/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/Aelieth/kerber-rust/compare/v1.2.4...v1.3.0
 [1.2.4]: https://github.com/Aelieth/kerber-rust/compare/v1.2.3...v1.2.4
 [1.2.3]: https://github.com/Aelieth/kerber-rust/compare/v1.2.2...v1.2.3
 [1.2.2]: https://github.com/Aelieth/kerber-rust/compare/v1.2.1...v1.2.2

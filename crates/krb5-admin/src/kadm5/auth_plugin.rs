@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use krb5_config::PluginRelations;
 use krb5_kdc::{Acl, AdminOp, Restrictions};
@@ -224,7 +224,7 @@ impl Kadm5Auth for SelfModule {
 
 pub struct AuthStack {
     modules: Vec<Arc<dyn Kadm5Auth>>,
-    acl: Option<Arc<Acl>>,
+    acl: Option<(usize, Arc<Acl>)>,
     self_on: bool,
 }
 
@@ -354,7 +354,7 @@ impl AuthStack {
         let op = AdminOp::ChangePassword;
         self.acl
             .as_ref()
-            .is_some_and(|a| a.allows_name(client, op, target, realm))
+            .is_some_and(|(_, a)| a.allows_name(client, op, target, realm))
             || (self.self_on && same_bytes(client, target, realm))
     }
 }
@@ -390,15 +390,29 @@ impl Kadm5AuthConfig {
                 modules.push(left.remove(index));
             }
         }
-        let kept = |b: &Arc<dyn Kadm5Auth>| modules.iter().any(|m| Arc::ptr_eq(m, b));
-        let (acl_on, self_on) = (kept(&acl_mod), kept(&self_mod));
+        let acl_at = modules.iter().position(|m| Arc::ptr_eq(m, &acl_mod));
+        let self_on = modules.iter().any(|m| Arc::ptr_eq(m, &self_mod));
         Self {
             stack: AuthStack {
                 modules,
-                acl: acl_on.then_some(acl),
+                acl: acl_at.map(|at| (at, acl)),
                 self_on,
             },
         }
+    }
+
+    fn with_acl(&self, acl: Acl) -> Option<Self> {
+        let &(at, _) = self.stack.acl.as_ref()?;
+        let acl = Arc::new(acl);
+        let mut modules = self.stack.modules.clone();
+        *modules.get_mut(at)? = Arc::new(AclModule(Arc::clone(&acl)));
+        Some(Self {
+            stack: AuthStack {
+                modules,
+                acl: Some((at, acl)),
+                self_on: self.stack.self_on,
+            },
+        })
     }
 
     #[must_use]
@@ -409,5 +423,40 @@ impl Kadm5AuthConfig {
     #[must_use]
     pub fn stack(&self) -> &AuthStack {
         &self.stack
+    }
+}
+
+pub(crate) type AuthCell = Arc<RwLock<Arc<Kadm5AuthConfig>>>;
+
+pub(crate) fn snapshot(cell: &AuthCell) -> Arc<Kadm5AuthConfig> {
+    Arc::clone(&cell.read().unwrap_or_else(PoisonError::into_inner))
+}
+
+#[derive(Clone)]
+pub struct AclSlot(AuthCell);
+
+impl AclSlot {
+    pub(crate) fn of(cell: &AuthCell) -> Option<Self> {
+        snapshot(cell)
+            .stack
+            .acl
+            .is_some()
+            .then(|| Self(Arc::clone(cell)))
+    }
+
+    pub fn replace(&self, acl: Acl) {
+        let mut cfg = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(next) = cfg.with_acl(acl) {
+            *cfg = Arc::new(next);
+        }
+    }
+
+    #[must_use]
+    pub fn current(&self) -> Arc<Acl> {
+        snapshot(&self.0)
+            .stack
+            .acl
+            .as_ref()
+            .map_or_else(|| Arc::new(Acl::none()), |(_, a)| Arc::clone(a))
     }
 }

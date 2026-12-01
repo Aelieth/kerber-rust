@@ -22,7 +22,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.2.4"
+version = "1.3.0"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0 OR MIT"
@@ -60,7 +60,7 @@ cmac = "0.8"
 crypto-bigint = { version = "0.7", default-features = false, features = ["zeroize"] }
 # SPAKE edwards25519 (MIT `edwards25519.c`). 5.0 shares cpufeatures 0.3 with the RustCrypto
 # crates; 4.1 would add cpufeatures 0.2. No `alloc`: no multiscalar API is used.
-curve25519-dalek = { version = "5.0.0", default-features = false, features = ["precomputed-tables", "zeroize"] }
+curve25519-dalek = { version = "5.1.0", default-features = false, features = ["precomputed-tables", "zeroize"] }
 des = { version = "0.9", features = ["zeroize"] }
 dns-lookup = "4.0.2"
 getrandom = "0.2"

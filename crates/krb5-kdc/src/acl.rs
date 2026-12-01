@@ -10,16 +10,39 @@ use crate::store::{
     KDB_REQUIRES_PWCHANGE, KDB_SUPPORT_DESMD5,
 };
 
-#[derive(Debug, Clone)]
-pub(crate) struct AclSyntaxError {
-    pub(crate) lineno: usize,
-    pub(crate) line: Vec<u8>,
-    pub(crate) message: Option<String>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AclSyntaxError {
+    lineno: usize,
+    last_lineno: usize,
+    line: Vec<u8>,
+    message: Option<String>,
 }
 
 impl AclSyntaxError {
+    #[must_use]
+    pub fn lineno(&self) -> usize {
+        self.lineno
+    }
+
+    #[must_use]
+    pub fn last_lineno(&self) -> usize {
+        self.last_lineno
+    }
+
+    #[must_use]
+    pub fn line(&self) -> &[u8] {
+        &self.line
+    }
+
+    #[must_use]
+    pub fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+
     // MIT: `load_acl_file` (auth_acl.c:417-423)
-    pub(crate) fn located(&self, fname: &str) -> String {
+    #[must_use]
+    pub fn located(&self, fname: &str) -> String {
         let shown = String::from_utf8_lossy(&self.line[..self.line.len().min(10)]);
         let at = format!("syntax error at line {} <{shown}...>", self.lineno);
         if fname.is_empty() {
@@ -29,6 +52,17 @@ impl AclSyntaxError {
         }
     }
 }
+
+impl std::fmt::Display for AclSyntaxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.message {
+            Some(m) => f.write_str(m),
+            None => f.write_str(&self.located("")),
+        }
+    }
+}
+
+impl std::error::Error for AclSyntaxError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdminOp {
@@ -169,20 +203,59 @@ pub fn principal_flags_spec(spec: &str) -> (u32, bool) {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AclEntry {
-    pub(crate) principal: String,
-    pub(crate) add: bool,
-    pub(crate) delete: bool,
-    pub(crate) inquire: bool,
-    pub(crate) extract: bool,
-    pub(crate) changepw: bool,
-    pub(crate) modify: bool,
-    pub(crate) setkey: bool,
-    pub(crate) list: bool,
-    pub(crate) propagate: bool,
+pub struct AclEntry {
+    lineno: usize,
+    last_lineno: usize,
+    client_text: String,
+    ops_text: String,
+    target_text: Option<String>,
+    restrictions_text: Option<String>,
+    grants: u16,
     client: Option<PrincPat>,
     target: Option<PrincPat>,
-    pub(crate) restrictions: Option<Restrictions>,
+    restrictions: Option<Restrictions>,
+}
+
+impl AclEntry {
+    #[must_use]
+    pub fn lineno(&self) -> usize {
+        self.lineno
+    }
+
+    #[must_use]
+    pub fn last_lineno(&self) -> usize {
+        self.last_lineno
+    }
+
+    #[must_use]
+    pub fn client(&self) -> &str {
+        &self.client_text
+    }
+
+    #[must_use]
+    pub fn ops(&self) -> &str {
+        &self.ops_text
+    }
+
+    #[must_use]
+    pub fn target(&self) -> Option<&str> {
+        self.target_text.as_deref()
+    }
+
+    #[must_use]
+    pub fn restrictions_text(&self) -> Option<&str> {
+        self.restrictions_text.as_deref()
+    }
+
+    #[must_use]
+    pub fn restrictions(&self) -> Option<&Restrictions> {
+        self.restrictions.as_ref()
+    }
+
+    #[must_use]
+    pub fn permits(&self, op: AdminOp) -> bool {
+        self.grants & op_bit(op) != 0
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -211,56 +284,39 @@ impl Acl {
     }
 
     pub fn parse_bytes_with_realm(bytes: &[u8], default_realm: &str) -> Result<Self, Error> {
-        Self::parse_located(bytes, default_realm, "").map_err(|e| {
-            let located = e.located("");
-            Error::AclParse(e.message.unwrap_or(located))
-        })
+        Self::parse_located(bytes, default_realm, "").map_err(|e| Error::AclParse(e.to_string()))
     }
 
-    pub(crate) fn parse_located(
+    pub fn parse_located(
         bytes: &[u8],
         default_realm: &str,
         fname: &str,
     ) -> Result<Self, AclSyntaxError> {
-        let mut entries = Vec::new();
-        for (lineno, line) in acl_lines(bytes) {
-            let Ok(text) = std::str::from_utf8(&line) else {
-                return Err(AclSyntaxError {
-                    lineno,
-                    line,
-                    message: None,
-                });
-            };
-            match parse_line(text, default_realm, fname) {
-                Ok(entry) => entries.push(entry),
-                Err(message) => {
-                    return Err(AclSyntaxError {
-                        lineno,
-                        line,
-                        message,
-                    });
-                }
-            }
-        }
+        let entries = parse_entries(bytes, default_realm, fname).collect::<Result<_, _>>()?;
         Ok(Self { entries })
+    }
+
+    /// Empty exactly when `parse_located` succeeds.
+    #[must_use]
+    pub fn check_all(bytes: &[u8], default_realm: &str) -> Vec<AclSyntaxError> {
+        parse_entries(bytes, default_realm, "")
+            .filter_map(Result::err)
+            .collect()
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn allow_admin(admin: impl Into<String>) -> Result<Self, Error> {
-        let principal = admin.into();
-        let client = Some(parse_princ_pat(&principal)?);
+        let client_text = admin.into();
+        let client = Some(parse_princ_pat(&client_text)?);
         Ok(Self {
             entries: vec![AclEntry {
-                principal,
-                add: true,
-                delete: true,
-                inquire: true,
-                extract: true,
-                changepw: true,
-                modify: true,
-                setkey: true,
-                list: true,
-                propagate: true,
+                lineno: 1,
+                last_lineno: 1,
+                client_text,
+                ops_text: "*e".to_owned(),
+                target_text: None,
+                restrictions_text: None,
+                grants: ALL_OPS,
                 client,
                 target: None,
                 restrictions: None,
@@ -271,7 +327,7 @@ impl Acl {
     // MIT: `acl_check` (kadmin/server/auth_acl.c)
     #[must_use]
     pub fn allows(&self, actor: &str, op: AdminOp, target: Option<&str>) -> bool {
-        self.find(actor, target).is_some_and(|e| op_allowed(e, op))
+        self.deciding(actor, target).is_some_and(|e| e.permits(op))
     }
 
     /// A target that isn't UTF-8, matched by its bytes.
@@ -285,7 +341,7 @@ impl Acl {
     ) -> bool {
         let pat = PrincPat::of_name(target, realm);
         self.find_pat(actor, Some(&pat))
-            .is_some_and(|e| op_allowed(e, op))
+            .is_some_and(|e| e.permits(op))
     }
 
     #[must_use]
@@ -347,7 +403,7 @@ impl Acl {
         self.check(actor, AdminOp::Delete, Some(src))?;
         self.check(actor, AdminOp::Create, Some(dest))?;
         if self
-            .find(actor, Some(dest))
+            .deciding(actor, Some(dest))
             .is_some_and(|e| e.restrictions.is_some())
         {
             return deny(actor, AdminOp::Create);
@@ -360,7 +416,7 @@ impl Acl {
     pub fn check_addalias(&self, actor: &str, alias: &str, target: &str) -> Result<(), Error> {
         self.check(actor, AdminOp::Create, Some(alias))?;
         if self
-            .find(actor, Some(alias))
+            .deciding(actor, Some(alias))
             .is_some_and(|e| e.restrictions.is_some())
         {
             return deny(actor, AdminOp::Create);
@@ -370,13 +426,32 @@ impl Acl {
 
     #[must_use]
     pub fn restrictions(&self, actor: &str, target: Option<&str>) -> Option<&Restrictions> {
-        self.find(actor, target)
+        self.deciding(actor, target)
             .and_then(|e| e.restrictions.as_ref())
     }
 
-    fn find(&self, actor: &str, target: Option<&str>) -> Option<&AclEntry> {
+    #[must_use]
+    pub fn entries(&self) -> &[AclEntry] {
+        &self.entries
+    }
+
+    // MIT: `find_entry` (auth_acl.c:496-523)
+    #[must_use]
+    pub fn deciding(&self, actor: &str, target: Option<&str>) -> Option<&AclEntry> {
         let target_pat = target.and_then(|t| parse_princ_pat(t).ok());
         self.find_pat(actor, target_pat.as_ref())
+    }
+
+    /// Sound, not complete: a missing pair proves nothing.
+    #[must_use]
+    pub fn shadowed(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for (i, b) in self.entries.iter().enumerate() {
+            if let Some(a) = self.entries[..i].iter().find(|a| entry_covers(a, b)) {
+                out.push((b.lineno, a.lineno));
+            }
+        }
+        out
     }
 
     fn find_pat(&self, actor: &str, target_pat: Option<&PrincPat>) -> Option<&AclEntry> {
@@ -402,17 +477,20 @@ impl Acl {
     }
 }
 
-fn op_allowed(e: &AclEntry, op: AdminOp) -> bool {
+const ALL_OPS: u16 = 0x1ff;
+
+// MIT: `acl_op_table` (auth_acl.c:71-84)
+fn op_bit(op: AdminOp) -> u16 {
     match op {
-        AdminOp::Create => e.add,
-        AdminOp::Delete => e.delete,
-        AdminOp::Inquire => e.inquire,
-        AdminOp::Ktadd | AdminOp::Extract => e.extract,
-        AdminOp::ChangePassword => e.changepw,
-        AdminOp::Modify => e.modify,
-        AdminOp::SetKey => e.setkey,
-        AdminOp::List => e.list,
-        AdminOp::Propagate => e.propagate,
+        AdminOp::Create => 1,
+        AdminOp::Delete => 2,
+        AdminOp::Inquire => 4,
+        AdminOp::Ktadd | AdminOp::Extract => 8,
+        AdminOp::ChangePassword => 16,
+        AdminOp::Modify => 32,
+        AdminOp::SetKey => 64,
+        AdminOp::List => 128,
+        AdminOp::Propagate => 256,
     }
 }
 
@@ -464,24 +542,75 @@ impl PrincPat {
     }
 }
 
+fn entry_covers(a: &AclEntry, b: &AclEntry) -> bool {
+    let client = match (&a.client, &b.client) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(pa), Some(pb)) => pat_covers(pa, pb),
+    };
+    let target = match (&a.target, &b.target) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(pa), Some(pb)) if pa.components.iter().any(|c| is_backref(c)) => {
+            a.client == b.client && pa == pb
+        }
+        (Some(pa), Some(pb)) => pat_covers(pa, pb),
+    };
+    client && target
+}
+
+fn pat_covers(a: &PrincPat, b: &PrincPat) -> bool {
+    a.components.len() == b.components.len()
+        && (a.realm == b"*" || a.realm == b.realm)
+        && a.components
+            .iter()
+            .zip(&b.components)
+            .all(|(x, y)| x == b"*" || x == y)
+}
+
+fn is_backref(c: &[u8]) -> bool {
+    matches!(c, [b'*', b'1'..=b'9'])
+}
+
 #[derive(Default)]
 struct WildState {
     backref: Vec<Vec<u8>>,
 }
 
+fn parse_entries<'a>(
+    bytes: &[u8],
+    default_realm: &'a str,
+    fname: &'a str,
+) -> impl Iterator<Item = Result<AclEntry, AclSyntaxError>> + 'a {
+    acl_lines(bytes)
+        .into_iter()
+        .map(move |(lineno, last_lineno, line)| {
+            let parsed = std::str::from_utf8(&line)
+                .map_err(|_| None)
+                .and_then(|text| parse_line(text, (lineno, last_lineno), default_realm, fname));
+            parsed.map_err(|message| AclSyntaxError {
+                lineno,
+                last_lineno,
+                line,
+                message,
+            })
+        })
+}
+
 // MIT: `get_line` (auth_acl.c:102-153)
 /// A NUL ends a 127-byte read, and a # line ending in \ swallows the next.
-fn acl_lines(bytes: &[u8]) -> Vec<(usize, Vec<u8>)> {
+fn acl_lines(bytes: &[u8]) -> Vec<(usize, usize, Vec<u8>)> {
     const READ: usize = 127;
     let mut out = Vec::new();
     let mut rest = bytes;
     let mut lineno = 1;
     let mut incr = 0;
+    let mut open = false;
     let mut buf: Vec<u8> = Vec::new();
     loop {
         if rest.is_empty() {
             if buf.first().is_some_and(|&b| b != b'#') {
-                out.push((lineno, buf));
+                out.push((lineno, lineno + incr + usize::from(open) - 1, buf));
             }
             return out;
         }
@@ -493,7 +622,8 @@ fn acl_lines(bytes: &[u8]) -> Vec<(usize, Vec<u8>)> {
         let read = &rest[..n];
         rest = &rest[n..];
         buf.extend_from_slice(read.split(|&b| b == 0).next().unwrap_or_default());
-        if buf.last() != Some(&b'\n') {
+        open = buf.last() != Some(&b'\n');
+        if open {
             continue;
         }
         incr += 1;
@@ -505,7 +635,7 @@ fn acl_lines(bytes: &[u8]) -> Vec<(usize, Vec<u8>)> {
             incr = 0;
             buf.clear();
         } else {
-            out.push((lineno, std::mem::take(&mut buf)));
+            out.push((lineno, lineno + incr - 1, std::mem::take(&mut buf)));
             lineno += incr;
             incr = 0;
         }
@@ -514,47 +644,39 @@ fn acl_lines(bytes: &[u8]) -> Vec<(usize, Vec<u8>)> {
 
 // MIT: `parse_line` (auth_acl.c:360-364)
 // MIT: `parse_entry` (auth_acl.c:276-312)
-fn parse_line(line: &str, default_realm: &str, fname: &str) -> Result<AclEntry, Option<String>> {
+fn parse_line(
+    line: &str,
+    (lineno, last_lineno): (usize, usize),
+    default_realm: &str,
+    fname: &str,
+) -> Result<AclEntry, Option<String>> {
     let (client_s, ops, target_s, rs_s) = split_fields(line);
     if client_s.is_empty() || ops.is_empty() {
         return Err(None);
     }
-    let mut add = false;
-    let mut delete = false;
-    let mut inquire = false;
-    let mut extract = false;
-    let mut changepw = false;
-    let mut modify = false;
-    let mut setkey = false;
-    let mut list = false;
-    let mut propagate = false;
+    let mut grants = 0;
     for ch in ops.chars() {
         let rop = ch.to_ascii_lowercase();
-        // An upper-case letter revokes that operation.
-        let grant = rop == ch;
-        match rop {
-            'a' => add = grant,
-            'd' => delete = grant,
-            'i' => inquire = grant,
-            'e' => extract = grant,
-            'c' => changepw = grant,
-            'm' => modify = grant,
-            's' => setkey = grant,
-            'l' => list = grant,
-            'p' => propagate = grant,
-            '*' | 'x' => {
-                add = grant;
-                delete = grant;
-                inquire = grant;
-                changepw = grant;
-                modify = grant;
-                setkey = grant;
-                list = grant;
-                propagate = grant;
-            }
+        let bits = match rop {
+            'a' => op_bit(AdminOp::Create),
+            'd' => op_bit(AdminOp::Delete),
+            'i' => op_bit(AdminOp::Inquire),
+            'e' => op_bit(AdminOp::Extract),
+            'c' => op_bit(AdminOp::ChangePassword),
+            'm' => op_bit(AdminOp::Modify),
+            's' => op_bit(AdminOp::SetKey),
+            'l' => op_bit(AdminOp::List),
+            'p' => op_bit(AdminOp::Propagate),
+            '*' | 'x' => ALL_OPS & !op_bit(AdminOp::Extract),
             _ => {
                 return Err(Some(format!("Unrecognized ACL operation '{ch}' in {line}")));
             }
+        };
+        // An upper-case letter revokes that operation.
+        if rop == ch {
+            grants |= bits;
+        } else {
+            grants &= !bits;
         }
     }
     let client = if client_s == "*" {
@@ -583,16 +705,13 @@ fn parse_line(line: &str, default_realm: &str, fname: &str) -> Result<AclEntry, 
         })?),
     };
     Ok(AclEntry {
-        principal: client_s,
-        add,
-        delete,
-        inquire,
-        extract,
-        changepw,
-        modify,
-        setkey,
-        list,
-        propagate,
+        lineno,
+        last_lineno,
+        client_text: client_s,
+        ops_text: ops,
+        target_text: target_s,
+        restrictions_text: rs_s,
+        grants,
         client,
         target,
         restrictions,
@@ -928,6 +1047,111 @@ mod tests {
         assert!(Acl::parse("admin@KERBER.TEST a\\").is_err());
         let long = format!("{}@KERBER.TEST i\nadmin@KERBER.TEST a\n", "p".repeat(200));
         assert_eq!(Acl::parse(&long).unwrap().entries.len(), 2);
+    }
+
+    #[test]
+    fn acl_check_all_skips_bad_lines_and_agrees_with_parse_located() {
+        let text = b"# c\nok@R a\n\nbad@R Z\nx@R \\\n Q\nok2@R i";
+        let spans: Vec<_> = Acl::check_all(text, "R")
+            .iter()
+            .map(|e| (e.lineno(), e.last_lineno()))
+            .collect();
+        assert_eq!(spans, [(4, 4), (5, 6)]);
+        for t in [
+            &text[..],
+            b"ok@R a\n",
+            b"",
+            b"a@R \\\n",
+            b"\xff@R a\n",
+            b"a@R a\0x\nb@R i\n",
+            b"a@R a\r\n",
+            b"a@R a *@R -nope\n",
+        ] {
+            let first = Acl::parse_located(t, "R", "").err();
+            assert_eq!(Acl::check_all(t, "R").first(), first.as_ref());
+        }
+    }
+
+    #[test]
+    fn acl_entries_keep_text_and_deciding_agrees_with_allows() {
+        use AdminOp as O;
+        let nine = [
+            O::Create,
+            O::Delete,
+            O::Inquire,
+            O::Extract,
+            O::ChangePassword,
+            O::Modify,
+            O::SetKey,
+            O::List,
+            O::Propagate,
+        ];
+        for (ch, op) in "adiecmslp".chars().zip(nine) {
+            let acl = Acl::parse(&format!("u@R {ch}\n")).unwrap();
+            assert_eq!(
+                nine.map(|o| acl.entries()[0].permits(o)),
+                nine.map(|o| o == op)
+            );
+        }
+        for all in ["*", "x"] {
+            let acl = Acl::parse(&format!("u@R {all}\n")).unwrap();
+            let got = nine.map(|o| acl.entries()[0].permits(o));
+            assert_eq!(got, nine.map(|o| o != O::Extract));
+        }
+        let acl =
+            Acl::parse("# c\n*/admin@R i\nu@R aD \\\n */*@R -maxlife 1h\n*@R *e *1@R\n").unwrap();
+        let e = &acl.entries()[1];
+        let text = (e.client(), e.ops(), e.target(), e.restrictions_text());
+        assert_eq!((e.lineno(), e.last_lineno()), (3, 4));
+        assert_eq!(text, ("u@R", "aD", Some("*/*@R"), Some("-maxlife 1h")));
+        for a in ["u@R", "x/admin@R", "v@R", "bad\\"] {
+            for t in [None, Some("u@R"), Some("x/y@R"), Some("v@R"), Some("bad\\")] {
+                for op in nine.into_iter().chain([O::Ktadd]) {
+                    let via = acl.deciding(a, t).is_some_and(|e| e.permits(op));
+                    assert_eq!(acl.allows(a, op, t), via);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn acl_shadowed_is_sound_and_finds_the_plain_cases() {
+        let acl = Acl::parse(concat!(
+            "# rights\n*/admin@R *\nu@R a\nu@R d\n*@R i u@R\nv@R i *@R\nv@R l x@R\n",
+            "w/*@R c *1@R\nw/*@R m *1@R\nw/x@R m *1@R\n*@* m\nz@Q m\nw/x@R a *@*\n",
+        ))
+        .unwrap();
+        let shadowed = acl.shadowed();
+        assert_eq!(shadowed, [(4, 3), (7, 6), (9, 8), (12, 11)]);
+        let pats = acl
+            .entries
+            .iter()
+            .flat_map(|e| e.client.iter().chain(&e.target));
+        let mut comps = std::collections::BTreeSet::from(["fresh".to_owned()]);
+        let mut realms = std::collections::BTreeSet::from(["OTHER".to_owned()]);
+        for p in pats {
+            comps.extend(
+                p.components
+                    .iter()
+                    .map(|c| String::from_utf8_lossy(c).into_owned()),
+            );
+            realms.insert(String::from_utf8_lossy(&p.realm).into_owned());
+        }
+        let mut names = vec![None];
+        for r in &realms {
+            names.push(Some(format!("f/f/f@{r}")));
+            for c in &comps {
+                names.push(Some(format!("{c}@{r}")));
+                names.extend(comps.iter().map(|d| Some(format!("{c}/{d}@{r}"))));
+            }
+        }
+        for a in names.iter().flatten() {
+            for t in &names {
+                if let Some(e) = acl.deciding(a, t.as_deref()) {
+                    assert!(!shadowed.iter().any(|&(b, _)| b == e.lineno()), "{a} {t:?}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -7,7 +7,36 @@ needs. A default build carries the daemon runtime (`daemon`, on by default) and 
 the test fixtures (`test-hooks`, off), so an embedder takes `krb5-kdc` and
 `krb5-admin` with `default-features = false`.
 
-This page is as of v1.2.4. The host's side of the contract is in [host-contract.md](host-contract.md).
+This page is as of v1.3.0. The host's side of the contract is in [host-contract.md](host-contract.md).
+
+## New in 1.3.0
+
+All additive, except that `Acl` equality now also compares each line's number and text.
+**ACL text.** `Acl::parse_located(bytes, realm, fname)` stops at the first bad
+line, as kadmind does; `Acl::check_all(bytes, realm)` skips each bad logical line and goes on, is
+empty exactly when `parse_located` succeeds, and starts with its error when `fname` is empty
+(a restrictions message names the file). An `AclSyntaxError` gives
+`lineno()` and `last_lineno()` (1-based physical lines, comments and blank lines counted, so a `\`
+continuation spans both), `line()`, `message()` (`None` is MIT's plain syntax error) and
+`located(fname)`, MIT's own text. A NUL byte cuts its line short, as MIT's reading does, and line
+numbers drift after one: refuse NUL first.
+
+**Entries.** `Acl::entries()` gives each `AclEntry` with its span and its `client()`, `ops()`,
+`target()` and `restrictions_text()` as written, `restrictions()`, and `permits(op)`; `*` and `x`
+grant every op but `Extract`. `Acl::deciding(actor, target)` is MIT's `find_entry`: the first line
+matching both names, whatever its ops, so `allows(a, op, t)` is
+`deciding(a, t).is_some_and(|e| e.permits(op))`. A target that doesn't parse counts as none there.
+`Acl::shadowed()` lists `(line, by_line)` when an earlier line matches every request the later one
+does: each of its client and target is absent, `*`, or has as many components, each `*` or equal,
+with the realm `*` or equal. A back-reference in the earlier target counts only for an identical
+line, and two lines together never count. It is silent on what it can't prove.
+
+**Live swap.** `Kadmind::acl_slot()` gives an `AclSlot` unless `[plugins] kadm5_auth` drops `acl`;
+take it before `serve`. Each kadmin RPC and kpasswd request reads one ACL from start to end:
+`replace(acl)` serves from the next one, an open session's next call included, and a request
+already running when `replace` returns finishes on the old ACL. `current()` is the ACL in use. The
+other modules keep their order. The kadmind daemon keeps MIT's rule that an ACL change takes a
+restart.
 
 ## New in 1.2.4
 
@@ -292,7 +321,7 @@ embedder's workspace must carry the same patch, from this repository at the tag 
 
 ```toml
 [patch.crates-io]
-rasn = { git = "https://github.com/Aelieth/kerber-rust", tag = "v1.2.4" }
+rasn = { git = "https://github.com/Aelieth/kerber-rust", tag = "v1.3.0" }
 ```
 
 Without it, `krb5-types` fails to compile on `rasn::KERBER_RUST_NEEDS_THIS_PATCH`.

@@ -5,7 +5,7 @@ use std::io;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::os::fd::RawFd;
 use std::path::PathBuf;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use krb5_config::listen::{BindAddresses, BindType, ListenLog};
@@ -26,7 +26,9 @@ use krb5_kdc::{
 use krb5_log::klog::{self, Severity};
 use krb5_protocol::{AcceptorConfig, ReplayCache};
 
-use crate::kadm5::{IpropResync, Kadm5Auth, Kadm5AuthConfig, Kadm5Conn};
+use crate::kadm5::{
+    AclSlot, AuthCell, IpropResync, Kadm5Auth, Kadm5AuthConfig, Kadm5Conn, snapshot,
+};
 use crate::listen::{client_addr, handle_kpasswd_from, kpasswd_toolong_error};
 use crate::{Programs, RpcPeer, UnhandledRpc, acceptor_names_served};
 
@@ -227,7 +229,7 @@ enum BindService {
 
 pub struct Kadmind {
     store: SharedStore,
-    authcfg: Arc<Kadm5AuthConfig>,
+    authcfg: AuthCell,
     cpw_key: Option<ProtocolKey>,
     rcache: ReplayCache,
     conf: Arc<AcceptorConfig>,
@@ -277,11 +279,11 @@ impl Kadmind {
             &cfg.profile.krb5,
             "kadm5_auth",
         );
-        let authcfg = Arc::new(Kadm5AuthConfig::build(
+        let authcfg = Arc::new(RwLock::new(Arc::new(Kadm5AuthConfig::build(
             cfg.acl,
             &cfg.auth_modules,
             &relations,
-        ));
+        ))));
         let iprop_resync = cfg.iprop.as_ref().and_then(|ip| {
             ip.dump_file.as_ref().map(|dump_file| {
                 let realm = store
@@ -336,6 +338,11 @@ impl Kadmind {
     }
 
     #[must_use]
+    pub fn acl_slot(&self) -> Option<AclSlot> {
+        AclSlot::of(&self.authcfg)
+    }
+
+    #[must_use]
     pub fn serves_kpasswd(&self) -> bool {
         self.cpw_key.is_some()
     }
@@ -366,9 +373,10 @@ impl Dispatch for Kadmind {
         let replay = ReplayCache::new();
         let from = client_addr(remote.ip());
         let here = Some(local.ip());
+        let authcfg = snapshot(&self.authcfg);
         match handle_kpasswd_from(
             &self.store,
-            &self.authcfg,
+            &authcfg,
             &self.conf,
             &replay,
             request,
