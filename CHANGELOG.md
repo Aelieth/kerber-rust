@@ -18,6 +18,10 @@ any other `###` heading.
 
 ## [1.3.0] - 2026-11-30
 
+### Security
+
+- **crypto.** curve25519-dalek 5.1.0 fixes RUSTSEC-2026-0620 (AVX-512 scalar multiplication) in SPAKE.
+
 ### Added
 
 - **kdc.** `AclSyntaxError`, `Acl::parse_located` and `Acl::check_all` give bad ACL lines at their lines.

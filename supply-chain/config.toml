@@ -119,7 +119,7 @@ criteria = "safe-to-deploy"
 notes = "A RustCrypto constant-time utility, compiled through crypto-bigint, digest and sec1 on secret paths; exempted, unaudited."
 
 [[exemptions.curve25519-dalek]]
-version = "5.0.0"
+version = "5.1.0"
 criteria = "safe-to-deploy"
 notes = "SPAKE edwards25519 (krb5-crypto spake/edwards25519.rs), features precomputed-tables + zeroize. No importable safe-to-deploy audit: Google's is ub-risk-1 for 4.0.0. Checked by MIT t_vectors.c known answers from both sides (krb5-crypto tests/spake_vectors.rs)."
 
