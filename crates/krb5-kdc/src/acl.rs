@@ -435,7 +435,7 @@ impl Acl {
         &self.entries
     }
 
-    // MIT: `find_entry` (auth_acl.c:496-523)
+    // MIT: `find_entry` (auth_acl.c:497-521)
     #[must_use]
     pub fn deciding(&self, actor: &str, target: Option<&str>) -> Option<&AclEntry> {
         let target_pat = target.and_then(|t| parse_princ_pat(t).ok());
