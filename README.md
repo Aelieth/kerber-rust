@@ -100,10 +100,10 @@ its checks are graded as that version behaves. A *check* is one thing the harnes
 such as a command's exit code or output, a log line or a file's contents. It passes or fails, or it is
 only recorded (informational).
 
-**1.3.0's runs.** The 1.3.0 code runs 1.2.4's whole test list once, on the tagged commit, with
-MIT 1.22.2 first in each comparison, plus the ACL API's checks against MIT's `kadmind` and `kadmin`,
-and KLLDAP's acceptance on the same commit. The results record, docs/results/1.3.0.md, is added
-after the tag.
+**1.3.0's runs.** The 1.3.0 code ran 1.2.4's whole test list once, on the tagged commit, with
+MIT 1.22.2 first in each comparison, plus the ACL API's checks against MIT's `kadmind` and `kadmin`.
+KLLDAP's acceptance runs on the same commit. The results record is
+[docs/results/1.3.0.md](docs/results/1.3.0.md).
 
 **1.2.4's runs.** The 1.2.4 code ran 1.2.3's whole test list once, on the tagged commit, with
 MIT 1.22.2 first in each comparison, plus daylight-saving oracles and KLLDAP's acceptance on the
