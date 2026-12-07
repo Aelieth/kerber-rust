@@ -145,6 +145,26 @@ fn a_kpasswd_length_past_the_buffer_is_mits_field_toolong() {
 }
 
 #[test]
+fn a_kpasswd_ap_req_that_wont_decode_gets_mits_result_3_over_tcp() {
+    let (kpasswd, _, flag, served) = serving();
+    let mut c = connect(kpasswd);
+    let req = krb5_admin::encode_kpasswd_req(&[0, 1, 2, 3], b"x");
+    let len = u32::try_from(req.len()).unwrap().to_be_bytes();
+    c.write_all(&[&len[..], &req].concat()).unwrap();
+    let mut len = [0u8; 4];
+    c.read_exact(&mut len).unwrap();
+    let mut rep = vec![0u8; usize::try_from(u32::from_be_bytes(len)).unwrap()];
+    c.read_exact(&mut rep).unwrap();
+    let e: KrbError = decode(&rep[6..]).unwrap();
+    let data = e.e_data.expect("e_data");
+    assert!(
+        data.as_ref()
+            .starts_with(b"\0\x03Failed reading application request")
+    );
+    stop(&flag, served);
+}
+
+#[test]
 fn a_kadm5_connection_stays_between_calls() {
     let (_, rpc, flag, served) = serving();
     let mut c = connect(rpc);

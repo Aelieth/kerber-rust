@@ -391,7 +391,7 @@ impl Dispatch for Kadmind {
             &self.conf,
             &replay,
             request,
-            (&from, Some(&peer)),
+            (&from, Some(&peer), !is_tcp),
             here,
         ) {
             Ok(reply) => Reply::Send(reply),

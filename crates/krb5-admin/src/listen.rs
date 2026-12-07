@@ -379,14 +379,14 @@ fn kpasswd_log_line(setpw: bool, from: &str, client: &str, target: &str, text: &
     }
 }
 
-/// Any failure is KRB-ERROR 60, e-data code 3.
+/// `Err` sends nothing.
 pub(crate) fn handle_kpasswd_from(
     store: &SharedStore,
     authcfg: &crate::kadm5::Kadm5AuthConfig,
     conf: &AcceptorConfig,
     replay: &ReplayCache,
     raw: &[u8],
-    (from, peer): (&str, Option<&HostAddress>),
+    (from, peer, udp): (&str, Option<&HostAddress>, bool),
     local: Option<std::net::IpAddr>,
 ) -> Result<Vec<u8>, Error> {
     if raw.len() < 4 {
@@ -410,10 +410,13 @@ pub(crate) fn handle_kpasswd_from(
         return Err(Error::Inner("Message stream modified".into()));
     }
     let ap_req = &raw[6..6 + ap_len];
-    // Stricter than MIT: a reply is never answered, so spoofed servers
-    // cannot answer each other (CVE-2002-2443).
+    // Stricter than MIT, against reflection: a reply (CVE-2002-2443), or
+    // over UDP an AP-REQ that won't decode, gets no answer.
     if ap_len == 0 || is_app_tag(ap_req, 15) || is_app_tag(ap_req, 30) {
         return Err(Error::Inner("Invalid message type".into()));
+    }
+    if udp && let Err(e) = decode::<krb5_types::ApReq>(ap_req) {
+        return Err(Error::Inner(e.to_string()));
     }
     let priv_raw = &raw[6 + ap_len..];
     let (store_realm, changepw) = {
@@ -787,7 +790,7 @@ mod tests {
             &AcceptorConfig::default(),
             &ReplayCache::new(),
             &req,
-            ("127.0.0.1", None),
+            ("127.0.0.1", None, true),
             Some(std::net::IpAddr::from([127, 0, 0, 1])),
         )
         .unwrap();
@@ -894,7 +897,7 @@ mod tests {
                 &AcceptorConfig::default(),
                 &ReplayCache::new(),
                 frame,
-                ("127.0.0.1", None),
+                ("127.0.0.1", None, true),
                 Some(std::net::IpAddr::from([127, 0, 0, 1])),
             )
             .unwrap_err()

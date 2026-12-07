@@ -315,10 +315,10 @@ docker exec "$NAME" sh -c "tail -n +$((nlog + 1)) /tmp/kadmind.log" | grep -q 'c
 
 echo "==== Rust kpasswd raw vno/length (schpw.c:60-82) ===="
 pin_kpasswd_raw_rust
-echo "==== Rust kpasswd bad AP-REQ retransmit (schpw.c:126-136,110-111) ===="
-pin_kpasswd_apreq_retransmit "$NAME" "Rust"
+echo "==== Rust kpasswd undecodable AP-REQ: no answer (stricter than MIT) ===="
+pin_kpasswd_unanswered "$NAME" "Rust" apreq
 echo "==== Rust kpasswd fill-datagram AP-REQ (schpw.c:89-95) ===="
-pin_kpasswd_fill_datagram "$NAME" "Rust"
+pin_kpasswd_unanswered "$NAME" "Rust" fill
 
 log "kpasswd.gate" "ok" ',"principal":"user@KERBER.TEST","op":"kpasswd-rust"'
 exit 0

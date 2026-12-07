@@ -47,7 +47,7 @@ elif kind == "len":
     pkt = struct.pack(">HHH", 99, 1, 0)
 elif kind == "apreq":
     # schpw.c:89 uses `>=` so AP-REQ must leave at least one PRIV byte
-    # or MIT goto bailout (no datagram). Junk AP-REQ then chpwfail.
+    # or MIT goto bailout (no datagram). Junk AP-REQ: MIT chpwfail, ours nothing.
     pkt = struct.pack(">HHH", 11, 1, 4) + b"junk" + b"x"
 elif kind == "fill":
     pkt = struct.pack(">HHH", 10, 1, 4) + b"junk"
@@ -97,19 +97,19 @@ pin_kpasswd_apreq_retransmit() {
     done
 }
 
-pin_kpasswd_fill_datagram() {
-    local ctn=$1 label=$2 run OUT rc
+pin_kpasswd_unanswered() {
+    local ctn=$1 label=$2 kind=$3 run OUT rc
     for run in 1 2; do
-        echo "---- $label fill-datagram AP-REQ $run ----"
+        echo "---- $label $kind AP-REQ $run ----"
         set +e
-        OUT="$(kpasswd_raw "$ctn" fill)"
+        OUT="$(kpasswd_raw "$ctn" "$kind")"
         rc=$?
         set -e
         echo "$OUT"
         [ "$rc" -eq 2 ]
         echo "$OUT" | grep -F timeout
         if echo "$OUT" | grep -F 'hex='; then
-            echo "$label framed a fill-the-datagram kpasswd AP-REQ" >&2
+            echo "$label answered a $kind kpasswd AP-REQ" >&2
             exit 1
         fi
     done

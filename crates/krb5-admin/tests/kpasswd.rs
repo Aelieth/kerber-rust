@@ -280,43 +280,57 @@ fn kpasswd_logs_the_code_text_for_an_empty_password_and_the_module_sentence_for_
 }
 
 #[test]
-fn kpasswd_bad_ap_req_is_chpwfail_autherror() {
+fn kpasswd_answers_only_an_ap_req_that_decodes() {
     use krb5_asn1::decode;
     use krb5_kdc::shared_dump as shared_store;
-
     use krb5_types::KrbError;
 
     krb5_config::isolate_test_krb5();
 
     let (store, acl) = bootstrap_documented().unwrap();
-    let req = encode_kpasswd_req(&[0, 1, 2, 3], b"x");
+    let user = PrincipalName::new(PrincipalName::NT_PRINCIPAL, [TEST_USER]);
+    let tgt = krb5_testkit::issue_tgt(&store, TEST_USER, 0x2400_0101);
+    let ap = build_ap_req(
+        tgt.rep.0.ticket.clone(),
+        &tgt.session_key,
+        &krb5_types::ascii(TEST_REALM),
+        &user,
+    )
+    .expect("AP-REQ");
     let shared = shared_store(store);
-    let r1 = kpasswd_answer(
-        &shared,
-        &acl,
-        &AcceptorConfig::default(),
-        &ReplayCache::new(),
-        &req,
-    )
-    .expect("chpwfail");
-    let r2 = kpasswd_answer(
-        &shared,
-        &acl,
-        &AcceptorConfig::default(),
-        &ReplayCache::new(),
-        &req,
-    )
-    .expect("retransmit");
-    for rep in [&r1, &r2] {
-        assert!(rep.len() > 6);
+    let answer = |req: &[u8]| {
+        let (conf, replay) = (AcceptorConfig::default(), ReplayCache::new());
+        kpasswd_answer(&shared, &acl, &conf, &replay, req)
+    };
+    let junk = answer(&encode_kpasswd_req(&[0, 1, 2, 3], b"x"));
+    assert!(
+        junk.expect_err("no answer")
+            .to_string()
+            .contains("DER decode failed")
+    );
+
+    let ap = encode(&ap).expect("encode ap");
+    // The field's KH.4 probe (harness/field/lib/udp-send.py ap-req KERBER.TEST).
+    let probe = "6e8189308186a003020105a10302010ea20703050000000000a35461523050a003020105a10d1b0b4b45524245522e54455354a21d301ba003020101a11430121b066b61646d696e1b086368616e67657077a31b3019a003020112a212041000000000000000000000000000000000a41b3019a003020112a212041000000000000000000000000000000000";
+    let probe: Vec<u8> = (0..probe.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&probe[i..i + 2], 16).unwrap())
+        .collect();
+    let (req, field) = (
+        encode_kpasswd_req(&ap, b"x"),
+        encode_kpasswd_req(&probe, b"x"),
+    );
+    for rep in [answer(&req), answer(&req), answer(&field)].map(|r| r.expect("chpwfail")) {
         assert_eq!(&rep[4..6], &[0, 0], "AP-REP length 0");
         let e: KrbError = decode(&rep[6..]).expect("framed KRB-ERROR");
         assert_eq!(e.error_code, krb5_types::err::GENERIC);
         assert!(e.e_text.is_none());
         assert_eq!(e.sname.name_type, PrincipalName::NT_PRINCIPAL);
         let data = e.e_data.as_ref().expect("e_data");
-        assert!(data.len() >= 2 && data.as_ref()[0] == 0 && data.as_ref()[1] == 3);
-        assert!(data.as_ref()[2..].starts_with(b"Failed reading application request"));
+        assert!(
+            data.as_ref()
+                .starts_with(b"\0\x03Failed reading application request")
+        );
     }
 }
 

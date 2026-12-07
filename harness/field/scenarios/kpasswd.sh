@@ -7,12 +7,12 @@
 #   KH.5: khuser sets its own to alice-changed's password, a NUL and 'suffix' (setpw.py --frame); kinit with the
 #         part before the NUL;
 #   KH.6: the database cannot be written (bound read-only), then is gone (moved aside): MIT's answers, no path;
-#   KH.4: kpasswd's answer to its own error frame (CVE-2002-2443's loop);
+#   KH.4: kpasswd's answer to its own error frame (CVE-2002-2443's loop), and to an AP-REQ that doesn't decode;
 #   KH.3: kadmin/changepw (LOCKDOWN_KEYS) sets its own password with an INITIAL ticket;
 #   KH.1: admin/admin sets krbtgt/KERBER.TEST's password.
-# MIT answers KH.4's echo and allows KH.3 and KH.1 (INFO rows on its leg); ours refuses them (graded). Every other
-# row is graded on both legs, MIT's first. KH.3 and KH.1 change keys on a leg that allows it, so this scenario is
-# the last of its profiles.
+# MIT answers KH.4's echo and junk and allows KH.3 and KH.1 (INFO rows on its leg); ours refuses them (graded).
+# Every other row is graded on both legs, MIT's first. KH.3 and KH.1 change keys on a leg that allows it, so this
+# scenario is the last of its profiles.
 # vms: kdc client2
 # legs: mit rust
 set -uo pipefail
@@ -124,10 +124,17 @@ check KH.6-gone.back rc run kdc "sudo mv $DB/principal.kh $DB/principal && sudo 
 
 section "KH.4 kpasswd's answer to its own error frame, sent back from client2 (CVE-2002-2443): MIT answers it (INFO), ours does not"
 kdcmark echo
-check KH.4.probe "^probe: sent 8 bytes, reply [0-9]+ bytes, version 1, AP-REP length 0, KRB-ERROR 60, result 3 'Failed reading application request'\$" run client2 "python3 \$HOME/kh/udp-send.py kdc.kerber.test"
+check KH.4.probe "^probe: sent [0-9]+ bytes, reply [0-9]+ bytes, version 1, AP-REP length 0, KRB-ERROR 60, result 3 'Failed reading application request'\$" run client2 "python3 \$HOME/kh/udp-send.py kdc.kerber.test ap-req $REALM"
 ours KH.4.echo '^echo: sent the reply back \([0-9]+ bytes\), no reply in 3 s$' '^echo: .*'
 kdcsince echo 'dispatching'
 ours KH.4.log 'Invalid message type - while dispatching \(udp\)$' '.*dispatching.*'
+
+section "KH.4 an AP-REQ of one zero byte, which doesn't decode: MIT answers it (INFO), ours does not"
+kdcmark junk
+run client2 "python3 \$HOME/kh/udp-send.py kdc.kerber.test junk"
+ours KH.4.junk '^probe: sent 8 bytes, no reply in 3 s$' '^probe: .*'
+kdcsince junk 'dispatching'
+ours KH.4.junk-log '^DER decode failed: .* - while dispatching \(udp\)$' '.*dispatching.*'
 
 section "KH.3 kadmin/changepw (LOCKDOWN_KEYS) sets its own password with an INITIAL ticket: MIT allows it (INFO); ours 5, kvno kept"
 check KH.3.setup "^Password for \"kadmin/changepw@$R\" changed\\.\$" runin kdc "alice's password ($ALICE), twice" "sudo kadmin.local -q 'cpw kadmin/changepw' 2>&1" < <(twice "$ALICE")

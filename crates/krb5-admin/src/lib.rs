@@ -63,7 +63,7 @@ pub fn handle_kpasswd_from(
     from: &str,
     local: Option<std::net::IpAddr>,
 ) -> Result<Vec<u8>, Error> {
-    listen::handle_kpasswd_from(store, authcfg, conf, replay, raw, (from, None), local)
+    listen::handle_kpasswd_from(store, authcfg, conf, replay, raw, (from, None, true), local)
 }
 
 /// `None` gives `actor` full privileges, as MIT's `kadmin.local`.
