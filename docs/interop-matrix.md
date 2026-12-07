@@ -41,7 +41,7 @@ A row that names a commit gives the run that proved it while 1.2.1 was built.
 | An in-place upgrade of kerber-rust | install.md's upgrade blocks as written: listeners, MIT's log lines, principals unchanged, MIT clients over UDP and TCP | `upgrade` |
 | Our client programs (`kinit`, `klist`, `kvno`, `kdestroy`, `ktutil`, `kswitch`) beside MIT's | called as a managed client calls them: FILE and DIR caches, keytabs, crossed caches and the refusals; FAST, SPAKE, S4U2Proxy, lifetimes and enctypes | `client-tools` |
 | MIT's `kinit` with PKINIT | anonymous and certificate requests, P-256 and RSA KDC identities from kdc.conf | `pkinit` |
-| MIT's `libkrb5` at kpasswd | set-password cells and raw datagrams at 464 | `kpasswd` |
+| MIT's `libkrb5` at kpasswd | set-password cells and raw datagrams at 464; ours answers no reply and no UDP AP-REQ that doesn't decode | `kpasswd` |
 | MIT's `kinit` and `kadmin` | ticket expiry, flags, renewal, postdating, policy and aes-sha2; what the KDC takes from kdc.conf; kadmind's writes against the KDC's lockout writes | `ticket-flags`, `kdc-profile`, `kdb-writes` |
 | An iprop replica of an MIT primary | this port's `kpropd` and `krb5kdc` on the replica, beside MIT's | `replica` |
 | Going back to MIT | install.md's section as written, the principals as kerber-rust kept them | `rollback` |
@@ -73,7 +73,7 @@ update log consistent 19 times and stable but behind once, where MIT's baseline 
 ran on Debian 13 and Rocky Linux 10 too, at `0f633715`: 228 and 220 kills, no unexpected result, and MIT's
 `kdb5_util` matched and loaded all 230 and 222 dumps.
 
-### Not yet matched in 1.3.0
+### Not yet matched in 1.3.1
 
 - **Client messages and logs.** None changes an outcome.
   - The KDC's AS_REQ line for a wrong encrypted-challenge password ends `Preauthentication failed`, where MIT's ends

@@ -2,6 +2,7 @@ use std::cell::Cell;
 
 use krb5_gss::GssContext;
 use krb5_log::klog::{self, Severity};
+use krb5_types::HostAddress;
 
 use super::codes::{
     CHPASS_PRINCIPAL, CHPASS_PRINCIPAL3, CHRAND_PRINCIPAL, CHRAND_PRINCIPAL3, CREATE_ALIAS,
@@ -15,6 +16,7 @@ use super::codes::{
 };
 use super::dispatch::auth_code_for;
 use super::xdr::XdrR;
+use crate::events::{AdminEvent, AdminService};
 
 pub(super) fn kadm5_op_name(proc: u32) -> Option<&'static str> {
     Some(match proc {
@@ -236,6 +238,7 @@ pub(super) struct Caller<'a> {
     pub(super) addr: &'a str,
     /// Flavor: RPCSEC_GSS 6, AUTH_GSSAPI 300001.
     pub(super) flavor: u32,
+    pub(super) peer: Option<HostAddress>,
 }
 
 // MIT: `log_unauth` (kadmin/server/server_stubs.c:403-428)
@@ -250,10 +253,7 @@ pub(super) fn kadm5_log_lines(
     prefetch: bool,
     defrealm: &str,
 ) -> Vec<String> {
-    let code = reply
-        .get(4..8)
-        .and_then(|b| b.try_into().ok())
-        .map_or(0, u32::from_be_bytes);
+    let code = reply_code(reply);
     let client = trunc_name(who.client);
     let service = trunc_name(who.service);
     let addr = who.addr;
@@ -310,11 +310,44 @@ pub(super) fn kadm5_service_name(ctx: &GssContext) -> String {
     }
 }
 
+fn reply_code(reply: &[u8]) -> u32 {
+    reply
+        .get(4..8)
+        .and_then(|b| b.try_into().ok())
+        .map_or(0, u32::from_be_bytes)
+}
+
 pub(super) fn kadm5_log_op(proc: u32, args: &[u8], who: &Caller<'_>, reply: &[u8], defrealm: &str) {
     let prefetch = PREFETCH_FAILED.replace(false);
+    let refused = crate::events::take_refused();
     for line in kadm5_log_lines(proc, args, who, reply, prefetch, defrealm) {
         emit(&line);
     }
+    let op = if proc == INIT {
+        Some("kadm5_init")
+    } else {
+        kadm5_op_name(proc)
+    };
+    // A failed lookup logs no line; the event still fires.
+    let Some(op) = op else {
+        return;
+    };
+    crate::events::send(|| {
+        let code = reply_code(reply);
+        let target = match proc {
+            INIT | GET_PRIVS => None,
+            RENAME_PRINCIPAL => rename_targets(args, defrealm).map(|(src, _)| src),
+            _ => Some(kadm5_prime_arg(proc, args, who.client, defrealm)),
+        };
+        let facts = (i64::from(code), refused);
+        AdminEvent::new(
+            AdminService::Kadm5,
+            op,
+            (who.client, target),
+            who.peer.as_ref(),
+            facts,
+        )
+    });
 }
 
 fn emit(line: &str) {

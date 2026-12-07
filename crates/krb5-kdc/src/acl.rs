@@ -495,7 +495,7 @@ fn op_bit(op: AdminOp) -> u16 {
 }
 
 fn deny(actor: &str, op: AdminOp) -> Result<(), Error> {
-    tracing::error!(
+    tracing::debug!(
         event = krb5_log::events::KDC_ACL,
         component = "krb5-kdc",
         outcome = "error",

@@ -7,7 +7,63 @@ needs. A default build carries the daemon runtime (`daemon`, on by default) and 
 the test fixtures (`test-hooks`, off), so an embedder takes `krb5-kdc` and
 `krb5-admin` with `default-features = false`.
 
-This page is as of v1.3.0. The host's side of the contract is in [host-contract.md](host-contract.md).
+This page is as of v1.3.1. The host's side of the contract is in [host-contract.md](host-contract.md).
+
+## New in 1.3.1
+
+All additive.
+
+**KDC events.** A store's `KdcAudit` gets three more `AuditState` fields. `error_code` is the
+KRB-ERROR's number (24, 7, 13), `None` in the seed call and on success. `ticket_client` and
+`ticket_client_realm` name a TGS request's header-ticket client, on success too. `tkt_renewed`
+is set only on success, so a refused renewal shows only in `kdc_options`. The peer is `cl_addr`
+and `cl_port`, as before.
+
+**Admin events.** `Kadmind::with_events(Arc<dyn AdminEvents>)` sends one `AdminEvent` per kadm5
+operation (`kadm5_init` included, iprop not) and per kpasswd request past its AP-REQ: `service`,
+`op`, `client`, `target`, `peer`, `code` and `outcome`. `Denied` is our own rights check (the ACL,
+INITIAL, the changepw service, lockdown), `HostRefused` the host store's `Denied` or `Refused`,
+whose `KADM5_AUTH_*` codes can match ours, `Done` success, and `Failed` the rest. A lookup that
+fails before the rights check logs no line, as MIT's, but sends `Failed` with `KADM5_UNK_PRINC`. A
+request refused before a client is known (GSS, an AP-REQ) sends none. The sink runs inline on the
+serving thread, before the reply, so it must not block or call back into the store. A panic in it
+is caught and changes no reply, under `panic = "unwind"` only. Only `Kadmind::serve` installs it;
+`kadm5_handle_rpc` and `serve_kadm5_conn` send none. `WriteIntent.peer` is the client's address
+from kadmind and kpasswd, `None` from an embedder's own call.
+
+**Stop.** `serve_all_with(store, udp, tcp, &Shutdown, KdcServeOptions, log)` serves the KDC and
+wakes on the `Shutdown`'s pipe, as `Kadmind::serve` does; `serve_all_until` still polls its
+flag. On a stop each loop returns after the batch in hand, a request already in dispatch runs
+to its end (Rust can't preempt it), and open streams are dropped, not drained. A host that must
+bound its stop joins with its own deadline (`JoinHandle::is_finished`) and gives the thread up.
+A thread given up keeps what its request holds:
+
+- the store's lock: the KDC's read guard for a whole request, kadmind's write guard for a whole
+  write, the host's `commit_change` included. std's `RwLock` prefers writers on Linux, so a
+  stuck reader and one waiting writer stop every new reader: after a timed join, an exit path
+  must not take the store's lock;
+- the host's own resources in the call or an OTP verify, such as a pooled connection or a host
+  lock: close pools with a limit, and give the host's blocking calls their own timeouts;
+- its listening sockets, so a rebind waits for the thread.
+
+kerber-rust holds no process-wide lock across a host call, and with iprop off its only threads, the
+OTP workers, are detached. The KDC's teardown no longer waits for the store's write guard.
+
+**Idle limits.** Both are off by default, as in MIT. `KdcServeOptions.idle_timeout` covers the
+KDC's TCP: a request must arrive whole within that long of the accept, and a reply that makes no
+progress for that long is dropped. `Kadmind::with_unauth_idle_timeout` does the same for kpasswd's
+TCP, and closes a kadm5 RPC connection whose GSS context isn't established after that long with no
+byte. A signed-in `kadmin` session keeps `ServeLimits.idle_timeout`, and the 35 s per-record
+deadline stays. A close logs "TCP connection timed out, dropping fd N from ADDR" at info, or "RPC
+record timed out, …" for kadm5. 35 s, the record deadline, suits both; the lab cell runs at 5 s.
+
+**kpasswd over UDP.** A datagram whose AP-REQ doesn't decode gets no answer, against reflection
+(stricter than MIT: [mit-deviations.md](../mit-deviations.md)). Over TCP, or when the AP-REQ
+decodes and then fails, the answer is still result 3.
+
+**Logs.** A failed decode or decrypt in the libraries logs at debug, since most are a peer's. Our
+own stored data that fails (a key, the database, a dump, an iprop update) logs a `krb5-kdc` error
+where it's read ([logging.md](../logging.md)).
 
 ## New in 1.3.0
 
@@ -244,7 +300,8 @@ loop on a thread beside the KDC's, or `krb5-kadmind` run beside the embedder.
 `per_ip_conns` are `None` by default, as MIT keeps neither; set them to shed an
 idle RPC connection or to refuse a new one past a per-source-IP count. A record
 that stalls is always closed at the loop's 35 s per-record deadline, whatever
-these are set to.
+these are set to. `Kadmind::with_unauth_idle_timeout` sheds only connections not
+yet signed in (New in 1.3.1).
 
 ## kadm5 hooks and `kadm5_auth`
 
@@ -321,7 +378,7 @@ embedder's workspace must carry the same patch, from this repository at the tag 
 
 ```toml
 [patch.crates-io]
-rasn = { git = "https://github.com/Aelieth/kerber-rust", tag = "v1.3.0" }
+rasn = { git = "https://github.com/Aelieth/kerber-rust", tag = "v1.3.1" }
 ```
 
 Without it, `krb5-types` fails to compile on `rasn::KERBER_RUST_NEEDS_THIS_PATCH`.
@@ -337,6 +394,7 @@ The embed-safe serve calls take sockets the caller already bound:
 
 - `serve_until(store, udp, tcp, shutdown, limits, log)`
 - `serve_all_until(store, Vec<UdpSocket>, Vec<TcpListener>, shutdown, ListenLimits, log)`
+- `serve_all_with(store, Vec<UdpSocket>, Vec<TcpListener>, &Shutdown, KdcServeOptions, log)`
 
 So bind the privileged ports first — `bind_udp_listeners(addrs)` and
 `bind_tcp_listeners(addrs)` (or `bind_tcp_listeners_with_backlog`), which may run
@@ -345,8 +403,8 @@ while the process still has the privilege to bind below 1024 — then serve on t
 the caller's. All three are behind the `daemon` feature, so they are not the embed path.
 
 `Shutdown::new()` with `Shutdown::stop_flag()` is the `AtomicBool` that
-`serve_all_until` polls; one `Shutdown` stops the KDC loop and `Kadmind::serve`
-together. `ListenLimits` holds `max_tcp_workers`, `max_tcp_request`,
+`serve_all_until` polls; `serve_all_with` wakes on its pipe. One `Shutdown` stops
+the KDC loop and `Kadmind::serve` together. `ListenLimits` holds `max_tcp_workers`, `max_tcp_request`,
 `max_dgram_reply_size`, and `shutdown_poll` (250 ms by default; it must be more
 than zero). The KDC's TCP backlog is 128.
 

@@ -268,20 +268,23 @@ pub(super) fn with_old_keys(
 
 // MIT: `preserve_one_old_key` (lib/kdb/kdb_cpw.c:86-114)
 // MIT: `krb5_dbe_def_decrypt_key_data` (lib/kdb/decrypt_key.c:74-99)
-fn open_wrap(mkey: Option<&ProtocolKey>, c: &[u8]) -> Result<(), Error> {
+pub(super) fn open_wrap(mkey: Option<&ProtocolKey>, c: &[u8]) -> Result<(), Error> {
     let Some(mkey) = mkey else {
         return Err(Error::Crypto("Stored master key is corrupted".into()));
     };
     if c.len() < 2 || i16::from_le_bytes([c[0], c[1]]) < 0 {
         return Err(Error::Crypto("Key size in database is invalid".into()));
     }
-    let text = match krb5_crypto::kdb_decrypt_key(mkey, c) {
-        Ok(_) => return Ok(()),
-        Err(krb5_crypto::Error::InvalidKeyLength) => "Cryptosystem internal error",
-        Err(krb5_crypto::Error::CiphertextTooShort) => {
+    let Err(e) = krb5_crypto::kdb_decrypt_key(mkey, c) else {
+        return Ok(());
+    };
+    crate::error::stored_key_error("old key", &e);
+    let text = match e {
+        krb5_crypto::Error::InvalidKeyLength => "Cryptosystem internal error",
+        krb5_crypto::Error::CiphertextTooShort => {
             "Message size is incompatible with encryption type"
         }
-        Err(_) => "Decrypt integrity check failed",
+        _ => "Decrypt integrity check failed",
     };
     Err(Error::Crypto(text.into()))
 }

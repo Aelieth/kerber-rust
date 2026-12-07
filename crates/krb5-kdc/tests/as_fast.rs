@@ -497,8 +497,17 @@ fn encrypted_challenge_skew_is_fast_wrapped() {
     let (store, _) = bootstrap_documented().expect("bootstrap");
     let key = user_key();
     let stale = KerberosTime::now().add_seconds(-10_000).unwrap();
-    let err = krb5_kdc::issue_as(&store, &fast_challenge_req(&store, &key, &stale, 831, 830))
-        .expect_err("skew");
+    let req = fast_challenge_req(&store, &key, &stale, 831, 830);
+    let mut got = None;
+    let logged = krb5_kdc::testrealm::errors_logged(|| {
+        got = krb5_kdc::issue_as(&store, &req).err();
+    });
+    assert_eq!(
+        logged,
+        Vec::<String>::new(),
+        "an armored AS refusal logs no ERROR"
+    );
+    let err = got.expect("skew");
     assert_eq!(issue_code(err.clone()), err::SKEW);
     assert!(
         e_data_has_fx_fast(&err),

@@ -1,7 +1,7 @@
 # Host contract
 
 What an embedder that keeps the realm in its own database (a host store) must do, and
-what kerber-rust does for it. As of v1.3.0. The contract covers only principals the host
+what kerber-rust does for it. As of v1.3.1. The contract covers only principals the host
 owns (carrying the mark). Every other principal behaves as MIT's. Stricter-than-MIT rows
 are in [mit-deviations.md](../mit-deviations.md). The rest of the embed surface is in
 [api.md](api.md).
@@ -81,6 +81,7 @@ commit; `rows[..].host_owned` in the commit is the authority.
     `Denied` with `KADM5_BAD_KEYSALTS`; stock kadmin prints "Invalid key/salt tuples".
   - `keepold`, and `password` (a `Zeroizing` copy) for create-with-password, chpass and
     kpasswd.
+  - `peer`: the kadmin or kpasswd client's address; `None` for `Local` and `Embedder`.
 - `rows: Vec<RowChange>`, one per touched row, built from the change's own undo journal:
   - `id` is canonical, with the realm. A rename gives the old id deleted and the new id created.
   - `before`, `after`: `Option<Principal>`.

@@ -34,6 +34,7 @@ struct TestHost {
     store: OnceLock<Weak<std::sync::RwLock<PrincipalStore>>>,
     race: Mutex<Option<PrincipalName>>,
     tokens: Mutex<Vec<bool>>,
+    intents: Mutex<Vec<String>>,
 }
 
 impl TestHost {
@@ -50,6 +51,7 @@ impl KerberosStore for TestHost {
     fn commit_change(&self, change: HostChange) -> Result<(), KerberosStoreError> {
         self.tokens.lock().unwrap().push(change.prepared.is_some());
         let i = &change.intent;
+        self.intents.lock().unwrap().push(format!("{i:?}"));
         self.seen
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -590,4 +592,100 @@ fn a_committing_creates_checks_hold_under_the_lock() {
     assert!(!committed);
     let left = store.read().unwrap().get_raw(&id).cloned().unwrap();
     assert_eq!(left.alias_target().as_deref(), Some("ghost@KERBER.TEST"));
+}
+
+#[derive(Default)]
+struct Events(Mutex<Vec<crate::AdminEvent>>);
+
+impl crate::AdminEvents for Events {
+    fn event(&self, e: &crate::AdminEvent) {
+        self.0.lock().unwrap().push(e.clone());
+    }
+}
+
+#[test]
+fn an_admin_event_says_where_the_refusal_was_made() {
+    use crate::AdminOutcome::{Denied, Done, Failed, HostRefused};
+    let (store, host, acl, actor) = hosted();
+    let events = Arc::new(Events::default());
+    crate::events::set_thread_events(Some(events.clone()));
+    let peer = krb5_types::HostAddress::from_socket(([192, 0, 2, 7], 1).into());
+    let authcfg = crate::Kadm5AuthConfig::from_acl(acl);
+    let user = format!("{TEST_USER}@{TEST_REALM}");
+    let run = |who: &str, target: &str| {
+        let args = chpass_args(target, "e2-event-pass");
+        let ticket = (true, false, Some(&peer));
+        let out = dispatch_kadm5_ticket(&store, &authcfg, who, CHPASS_PRINCIPAL, &args, ticket);
+        let (service, addr) = ("kadmin/admin", "192.0.2.7");
+        let peer = Some(peer.clone());
+        let caller = crate::kadm5::log::Caller {
+            client: who,
+            service,
+            addr,
+            flavor: 6,
+            peer,
+        };
+        kadm5_log_op(CHPASS_PRINCIPAL, &args, &caller, &out.unwrap(), TEST_REALM);
+    };
+    *host.deny.lock().unwrap() = Some(KADM5_AUTH_CHANGEPW);
+    run(&actor, TEST_USER);
+    *host.deny.lock().unwrap() = None;
+    run(&user, "admin");
+    run(&actor, "nosuch");
+    run(&actor, TEST_USER);
+    let got: Vec<_> = events
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            assert_eq!(
+                (e.op, e.peer.as_ref()),
+                ("kadm5_chpass_principal", Some(&peer))
+            );
+            (
+                e.client.clone(),
+                e.target.clone().unwrap(),
+                e.outcome,
+                e.code,
+            )
+        })
+        .collect();
+    let code = |c: u32| i64::from(c);
+    assert_eq!(
+        got,
+        [
+            (
+                actor.clone(),
+                user.clone(),
+                HostRefused,
+                code(KADM5_AUTH_CHANGEPW)
+            ),
+            (
+                user.clone(),
+                format!("admin@{TEST_REALM}"),
+                Denied,
+                code(KADM5_AUTH_CHANGEPW)
+            ),
+            (
+                actor.clone(),
+                format!("nosuch@{TEST_REALM}"),
+                Failed,
+                code(KADM5_UNK_PRINC)
+            ),
+            (actor, user, Done, 0),
+        ]
+    );
+    let intents = host.intents.lock().unwrap();
+    assert_eq!(
+        intents.len(),
+        2,
+        "the host saw the refused write and the done one"
+    );
+    for d in intents.iter() {
+        assert!(
+            d.contains("peer: Some(") && !d.contains("e2-event-pass"),
+            "{d}"
+        );
+    }
 }

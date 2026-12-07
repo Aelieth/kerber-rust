@@ -468,6 +468,7 @@ pub(crate) struct KdcDispatch {
     store: SharedStore,
     lookaside: Lookaside,
     max_dgram_reply_size: usize,
+    pub(crate) idle_timeout: Option<std::time::Duration>,
     #[cfg(test)]
     pub(crate) panic_on: Option<Vec<u8>>,
 }
@@ -478,6 +479,7 @@ impl KdcDispatch {
             store,
             lookaside: Lookaside::new(),
             max_dgram_reply_size,
+            idle_timeout: None,
             #[cfg(test)]
             panic_on: None,
         }
@@ -637,6 +639,10 @@ impl Dispatch for KdcDispatch {
         read_store(&self.store, |s| {
             s.otp_runtime().and_then(|rt| rt.pool().wake_read_fd())
         })
+    }
+
+    fn unauth_idle(&self) -> Option<std::time::Duration> {
+        self.idle_timeout
     }
 
     // MIT: `make_toolong_error` (kdc/kdc_util.c:1882-1913)

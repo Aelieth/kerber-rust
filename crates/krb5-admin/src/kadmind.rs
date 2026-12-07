@@ -25,7 +25,9 @@ use krb5_kdc::{
 };
 use krb5_log::klog::{self, Severity};
 use krb5_protocol::{AcceptorConfig, ReplayCache};
+use krb5_types::HostAddress;
 
+use crate::events::{AdminEvents, set_thread_events};
 use crate::kadm5::{
     AclSlot, AuthCell, IpropResync, Kadm5Auth, Kadm5AuthConfig, Kadm5Conn, snapshot,
 };
@@ -240,6 +242,8 @@ pub struct Kadmind {
     log: Arc<dyn AdminLog>,
     pwqual: Vec<Arc<dyn Pwqual>>,
     hooks: Vec<Arc<dyn Kadm5Hook>>,
+    events: Option<Arc<dyn AdminEvents>>,
+    unauth_idle: Option<Duration>,
 }
 
 impl Kadmind {
@@ -312,6 +316,8 @@ impl Kadmind {
             log: cfg.log,
             pwqual: cfg.pwqual,
             hooks: cfg.hooks,
+            events: None,
+            unauth_idle: None,
         })
     }
 
@@ -324,6 +330,20 @@ impl Kadmind {
     #[must_use]
     pub fn report_unhandled(mut self, report: UnhandledRpc) -> Self {
         self.report = Some(report);
+        self
+    }
+
+    #[must_use]
+    pub fn with_events(mut self, events: Arc<dyn AdminEvents>) -> Self {
+        self.events = Some(events);
+        self
+    }
+
+    /// kpasswd TCP: as `KdcServeOptions::idle_timeout`.
+    /// RPC before GSS: closed after this with no byte; the record deadline stays.
+    #[must_use]
+    pub fn with_unauth_idle_timeout(mut self, idle: Duration) -> Self {
+        self.unauth_idle = Some(idle);
         self
     }
 
@@ -372,6 +392,7 @@ impl Dispatch for Kadmind {
         }
         let replay = ReplayCache::new();
         let from = client_addr(remote.ip());
+        let peer = HostAddress::from_socket(remote);
         let here = Some(local.ip());
         let authcfg = snapshot(&self.authcfg);
         match handle_kpasswd_from(
@@ -380,10 +401,11 @@ impl Dispatch for Kadmind {
             &self.conf,
             &replay,
             request,
-            &from,
+            (&from, Some(&peer), !is_tcp),
             here,
         ) {
             Ok(reply) => Reply::Send(reply),
+            Err(crate::Error::Reported) => Reply::Nothing,
             Err(e) => {
                 let suffix = if is_tcp {
                     WHILE_DISPATCHING_TCP
@@ -400,6 +422,10 @@ impl Dispatch for Kadmind {
                 Reply::Failed(e.to_string())
             }
         }
+    }
+
+    fn unauth_idle(&self) -> Option<Duration> {
+        self.unauth_idle
     }
 
     fn make_toolong_error(&mut self) -> Result<Vec<u8>, String> {
@@ -606,6 +632,7 @@ fn run_logged(
         set_thread_kadm5_hook(kadmind.hooks.clone());
     }
     set_thread_admin_log(Some(Arc::clone(&kadmind.log)));
+    set_thread_events(kadmind.events.clone());
     let mut log = AdminLogFwd(Arc::clone(&kadmind.log));
     let serve_limits = net_server::ServeLimits {
         idle_timeout: kadmind.limits.idle_timeout,
@@ -622,6 +649,7 @@ fn run_logged(
         &mut log,
     );
     set_thread_admin_log(None);
+    set_thread_events(None);
     if set_pw {
         clear_thread_pwqual();
     }

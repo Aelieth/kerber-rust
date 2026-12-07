@@ -16,6 +16,29 @@ any other `###` heading.
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-07
+
+### Added
+
+- **kdc.** `AuditState.error_code`, `ticket_client` and `ticket_client_realm`: a refusal's code, who asked.
+- **admin.** `Kadmind::with_events`: one `AdminEvent` per kadm5 or kpasswd outcome, peer included.
+- **admin/kdc.** `WriteIntent.peer`: the address of the kadmin or kpasswd client behind a write.
+- **kdc.** `serve_all_with` and `KdcServeOptions`: a stop wakes the KDC at once; an idle limit for TCP.
+- **admin.** `Kadmind::with_unauth_idle_timeout` closes idle kpasswd TCP and kadm5 RPC before GSS.
+- **examples.** The lab harness takes `--events FILE`, `--idle-timeout SECS` and `RUST_LOG`.
+
+### Changed
+
+- **ci.** serde_json 1.0.157 (RUSTSEC-2026-0649, -0650: we parse no JSON); pin-project-lite 0.2.19.
+- **admin.** A kpasswd datagram whose AP-REQ doesn't decode gets no answer, against reflection.
+- **admin.** kpasswd's reflection drops (a reply sent back, a UDP AP-REQ that won't decode) log at debug.
+- **asn1/crypto.** A failed ASN.1 decode or a decrypt logs at debug; our own stored data's at error.
+- **admin/kdc/protocol.** An ACL denial, a refused AP-REQ and a refused AUTH_GSSAPI context log at debug.
+
+### Fixed
+
+- **kdc.** The KDC's stop no longer waits for the store's write lock a stuck kadmind write holds.
+
 ## [1.3.0] - 2026-12-01
 
 ### Security
@@ -4830,7 +4853,8 @@ FULL_RESYNC wait `$ok` printed-not-enforced.
   v2 export, AP-REQ verify, UDP/TCP 88 listener. Gate:
   `scripts/kdc-gate.sh` (MIT `kinit` + `kvno` against the Rust KDC).
 
-[Unreleased]: https://github.com/Aelieth/kerber-rust/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/Aelieth/kerber-rust/compare/v1.3.1...HEAD
+[1.3.1]: https://github.com/Aelieth/kerber-rust/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/Aelieth/kerber-rust/compare/v1.2.4...v1.3.0
 [1.2.4]: https://github.com/Aelieth/kerber-rust/compare/v1.2.3...v1.2.4
 [1.2.3]: https://github.com/Aelieth/kerber-rust/compare/v1.2.2...v1.2.3

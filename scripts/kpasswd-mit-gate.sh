@@ -224,7 +224,7 @@ pin_kpasswd_raw_mit
 echo "==== MIT kpasswd bad AP-REQ retransmit (schpw.c:126-136,110-111) ===="
 pin_kpasswd_apreq_retransmit "$NAME_MIT" "MIT"
 echo "==== MIT kpasswd fill-datagram AP-REQ (schpw.c:89-95) ===="
-pin_kpasswd_fill_datagram "$NAME_MIT" "MIT"
+pin_kpasswd_unanswered "$NAME_MIT" "MIT" fill
 
 # W1-Z Z1b.2: kinit's expired-password flow order (gic_pwd.c:205-240) against
 # the MIT KDC + MIT kadmind 464: the kadmin/changepw AS runs *first* with the

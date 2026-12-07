@@ -326,7 +326,7 @@ harness/field/run.sh --grade-logs ~/kerber-lab/runs/<run>   # the log grader ove
 | `ad.sh`, `ad/*.ps1`, `dc-ps.py` | `ad-trust`'s DC: each PowerShell script run over WinRM (`dc-ps.py`, the AD secrets from `FIELD_ADLAB_ENV`) and shown whole in the record; the DC's state against `ad/baseline.txt` before and after; every change logged before it is made and undone by `ad/undo.ps1`, which touches only those changes |
 | `ptydrive.py` | R2's pty driver: `su`, `passwd` and `pamtester` on a pseudo-terminal, their prompts answered from stdin |
 | `cc-remove.py` | `client-tools`' ccache helper on client2: MIT's `krb5_cc_remove_cred` (ctypes on client2's libkrb5) on one credential of a cache, by its server, and a `--self-test` on made-up credentials. It never reads a key |
-| `setpw.py`, `udp-send.py` | `kpasswd`'s drivers on client2: one set-password request through MIT's libkrb5 (ctypes; `krb5_set_password_using_ccache`, or with `--frame` the request built from `krb5_mk_req_extended` and `krb5_mk_priv` so the password may hold a NUL), and kpasswd's own error frame sent back to it |
+| `setpw.py`, `udp-send.py` | `kpasswd`'s drivers on client2: one set-password request through MIT's libkrb5 (ctypes; `krb5_set_password_using_ccache`, or with `--frame` the request built from `krb5_mk_req_extended` and `krb5_mk_priv` so the password may hold a NUL), and kpasswd's own error frame sent back to it, or a junk AP-REQ |
 | `kill-loop.py` | `kill-loop`'s driver, run as root: `drive` on kdc (the ops, the kills, a dump after each kill, `expect.jsonl` of what the acknowledged ops left) and `judge` on kdc2 (each dump through MIT's `kdb5_util load`, then MIT's `listprincs` and `getprinc`) |
 
 ## Scenarios
@@ -579,7 +579,8 @@ would remove it.
   ticket from the TGS is refused (7); a password holding a NUL (`--frame`) keys
   the part before it; with the database bound read-only the reply is MIT's text
   with no path (2), and with it moved aside the AP-REQ is not read (3); kpasswd's
-  own error frame sent back (`lib/udp-send.py`): MIT answers it, ours does not;
+  own error frame sent back (`lib/udp-send.py`): MIT answers it, ours does not,
+  and the same for an AP-REQ that doesn't decode;
   kadmin/changepw's own change and admin/admin's change of krbtgt: MIT allows
   both, ours answers 5 with the kvno kept. MIT's answers to those three are INFO
   lines (`scenarios/kpasswd.expect`); the rest are graded on both legs. The

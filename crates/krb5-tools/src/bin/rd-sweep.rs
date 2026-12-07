@@ -1020,7 +1020,7 @@ fn explicit_answer(
     shared: &krb5_kdc::SharedDump,
     acl: &krb5_kdc::Acl,
     conf: &AcceptorConfig,
-    frame: &[u8],
+    (frame, udp): (&[u8], bool),
 ) -> String {
     let authcfg = krb5_admin::Kadm5AuthConfig::from_acl(acl.clone());
     let Ok(rep) = krb5_admin::handle_kpasswd_from(
@@ -1029,7 +1029,7 @@ fn explicit_answer(
         conf,
         &ReplayCache::new(),
         frame,
-        "127.0.0.1",
+        ("127.0.0.1", udp),
         Some(std::net::IpAddr::from([127, 0, 0, 1])),
     ) else {
         return "drop".into();
@@ -1085,24 +1085,45 @@ fn judge_explicit(frames: &str, mit: &str, dump: &str, password: &str) -> Result
     let shared = krb5_kdc::shared_dump(store);
     let acl = krb5_kdc::Acl::new();
     let conf = kdc_context_conf();
-    let (mut n, mut parts) = (0, 0);
+    let (mut n, mut parts, mut drops) = (0, 0, 0);
     for line in frames.lines().filter(|l| !l.starts_with('#')) {
         let Some((id, hexed)) = line.split_once('\t') else {
             return Err(format!("bad frame line {line}"));
         };
         let frame = unhex(hexed).ok_or("bad frame hex")?;
-        let ours = explicit_answer(&shared, &acl, &conf, &frame);
+        let ours = explicit_answer(&shared, &acl, &conf, (&frame, false));
+        let udp = explicit_answer(&shared, &acl, &conf, (&frame, true));
+        let want_udp = if ap_req_decodes(&frame) {
+            ours.as_str()
+        } else {
+            "drop"
+        };
         let theirs = mit.get(id).copied().unwrap_or("none");
         n += 1;
-        if theirs.split(':').next() == Some(ours.as_str()) {
-            println!("SAME\t{id}\t{theirs}");
-        } else {
+        if theirs.split(':').next() != Some(ours.as_str()) {
             parts += 1;
             println!("PART\t{id}\tMIT {theirs}\tRust {ours}");
+        } else if udp != want_udp {
+            parts += 1;
+            println!("PART\t{id}\tMIT {theirs}\tRust {ours}\tUDP {udp}");
+        } else if udp != ours {
+            drops += 1;
+            println!("UDP-DROP\t{id}\t{theirs}");
+        } else {
+            println!("SAME\t{id}\t{theirs}");
         }
     }
-    println!("{parts} of {n} cases part from MIT");
+    println!("{parts} of {n} cases part from MIT; {drops} dropped over UDP");
     Ok(parts == 0)
+}
+
+fn ap_req_decodes(frame: &[u8]) -> bool {
+    let len = frame
+        .get(4..6)
+        .map_or(0, |l| usize::from(u16::from_be_bytes([l[0], l[1]])));
+    frame
+        .get(6..6 + len)
+        .is_some_and(|ap| decode::<ApReq>(ap).is_ok())
 }
 
 struct KaService {
