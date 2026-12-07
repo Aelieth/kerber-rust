@@ -8,6 +8,7 @@ use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
 use crate::Error;
+use crate::daemon::Shutdown;
 #[cfg(feature = "daemon")]
 use crate::daemon::Signals;
 use crate::issue::KdcDispatch;
@@ -184,6 +185,15 @@ impl Default for ListenLimits {
             shutdown_poll: Duration::from_millis(250),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
+pub struct KdcServeOptions {
+    pub limits: ListenLimits,
+    /// TCP: the request arrives whole within this of accept;
+    /// a reply stalled this long is dropped.
+    pub idle_timeout: Option<Duration>,
 }
 
 // MIT: `DEFAULT_TCP_LISTEN_BACKLOG` (include/osconf.hin:100-100)
@@ -703,7 +713,7 @@ pub fn serve_until(
     serve_all_until(store, vec![udp], vec![tcp], shutdown, limits, log)
 }
 
-#[allow(clippy::needless_pass_by_value)] // the loop owns the store and the stop flag
+#[allow(clippy::needless_pass_by_value)]
 pub fn serve_all_until(
     store: SharedStore,
     udp: Vec<UdpSocket>,
@@ -722,11 +732,32 @@ pub fn serve_all_until(
         stop: &shutdown,
         every: limits.shutdown_poll,
     };
-    serve_loop(store, &udp, &tcp, &wake, limits, log)
+    serve_loop(store, &udp, &tcp, &wake, limits, None, log)
+}
+
+#[allow(clippy::needless_pass_by_value)]
+pub fn serve_all_with(
+    store: SharedStore,
+    udp: Vec<UdpSocket>,
+    tcp: Vec<TcpListener>,
+    stop: &Shutdown,
+    opts: KdcServeOptions,
+    log: &KdcLog,
+) -> io::Result<()> {
+    let wake = Wake::Shutdown(stop);
+    serve_loop(
+        store,
+        &udp,
+        &tcp,
+        &wake,
+        opts.limits,
+        opts.idle_timeout,
+        log,
+    )
 }
 
 // MIT: `main` (kdc/main.c:1030-1030)
-#[allow(clippy::needless_pass_by_value)] // the loop owns the store
+#[allow(clippy::needless_pass_by_value)]
 #[cfg(feature = "daemon")]
 pub fn serve_daemon(
     store: SharedStore,
@@ -736,7 +767,15 @@ pub fn serve_daemon(
     limits: ListenLimits,
     log: &KdcLog,
 ) -> io::Result<()> {
-    serve_loop(store, &udp, &tcp, &Wake::Signals(signals), limits, log)
+    serve_loop(
+        store,
+        &udp,
+        &tcp,
+        &Wake::Signals(signals),
+        limits,
+        None,
+        log,
+    )
 }
 
 fn otp_serve_start(store: &SharedStore) {
@@ -758,6 +797,7 @@ fn serve_loop(
     tcp: &[TcpListener],
     wake: &Wake<'_>,
     limits: ListenLimits,
+    idle_timeout: Option<Duration>,
     log: &KdcLog,
 ) -> io::Result<()> {
     let _sink = log.sink.clone().map(klog::push_thread_sink);
@@ -766,6 +806,7 @@ fn serve_loop(
     otp_serve_start(&store);
     let teardown = Arc::clone(&store);
     let mut app = KdcDispatch::new(store, limits.max_dgram_reply_size);
+    app.idle_timeout = idle_timeout;
     let sockets = Sockets {
         udp,
         tcp,
@@ -781,12 +822,10 @@ fn serve_loop(
         &mut Klog,
     )
     .map(drop);
-    drop(
-        teardown
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take_otp_runtime(),
-    );
+    // A stuck writer mustn't block the stop.
+    if let Ok(mut s) = teardown.try_write() {
+        drop(s.take_otp_runtime());
+    }
     result
 }
 
@@ -950,6 +989,41 @@ mod tests {
         let e: KrbError = decode(&buf[..n]).unwrap();
         assert_eq!(e.error_code, err::RESPONSE_TOO_BIG);
         stop(&flag, h);
+    }
+
+    #[test]
+    fn serve_all_with_wakes_on_the_pipe_and_closes_an_idle_stream() {
+        for idle in [None, Some(Duration::from_millis(300))] {
+            let (store, _) = bootstrap_documented().unwrap();
+            let (udp, tcp) = krb5_testkit::loopback_udp_tcp();
+            let addr = tcp.local_addr().unwrap();
+            let stop = Shutdown::new();
+            let mut opts = KdcServeOptions::default();
+            opts.limits.shutdown_poll = Duration::from_secs(600);
+            opts.idle_timeout = idle;
+            let wake = stop.clone();
+            let h = thread::spawn(move || {
+                let (udp, tcp, log) = (vec![udp], vec![tcp], KdcLog::process());
+                serve_all_with(shared_store(store), udp, tcp, &wake, opts, &log).unwrap();
+            });
+            let c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let read = (&c).read(&mut [0u8; 1]);
+            match idle {
+                Some(_) => assert!(matches!(read, Ok(0)), "{read:?}"),
+                None => assert!(
+                    matches!(&read, Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+                    "{read:?}"
+                ),
+            }
+            let asked = std::time::Instant::now();
+            stop.trigger();
+            h.join().unwrap();
+            assert!(
+                asked.elapsed() < Duration::from_secs(5),
+                "not the 600 s flag poll"
+            );
+        }
     }
 
     /// Past the cap a new connection evicts the one that started first, and among connections of the same second the one met first from the top of the table: c1 started a second before c2 and c3, so c3 evicts c1 and takes its place at the table's start; c4 then meets c2 first from the top, and evicts it.

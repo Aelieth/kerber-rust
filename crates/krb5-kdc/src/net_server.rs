@@ -87,6 +87,10 @@ pub trait Dispatch {
         None
     }
 
+    fn unauth_idle(&self) -> Option<Duration> {
+        None
+    }
+
     fn make_toolong_error(&mut self) -> Result<Vec<u8>, String>;
 
     // MIT: `do_reset` (lib/apputils/net-server.c:246-253)
@@ -177,7 +181,6 @@ struct RpcConn {
     session: Box<dyn RpcSession>,
     phase: RpcPhase,
     authenticated: bool,
-    last_active: Instant,
 }
 
 enum RpcPhase {
@@ -242,6 +245,7 @@ pub(crate) struct Conn<S> {
     remote: SocketAddr,
     addrbuf: String,
     start_time: u64,
+    last_active: Instant,
     io: Io,
 }
 
@@ -277,6 +281,7 @@ pub(crate) struct Streams<S> {
     next_event: u64,
     scratch: Vec<u8>,
     limits: ServeLimits,
+    unauth_idle: Option<Duration>,
 }
 
 impl<S: Stream> Streams<S> {
@@ -289,6 +294,7 @@ impl<S: Stream> Streams<S> {
             next_event: 0,
             scratch: vec![0; READ_SIZE],
             limits: ServeLimits::default(),
+            unauth_idle: None,
         }
     }
 
@@ -338,6 +344,7 @@ impl<S: Stream> Streams<S> {
             remote,
             addrbuf: print_addr_port(&remote),
             start_time: now,
+            last_active: Instant::now(),
             io: Io::Read {
                 lenbuf: [0; 4],
                 offset: 0,
@@ -367,11 +374,11 @@ impl<S: Stream> Streams<S> {
             remote,
             addrbuf,
             start_time: now,
+            last_active: Instant::now(),
             io: Io::Rpc(RpcConn {
                 session,
                 phase: RpcPhase::Read(RpcRead::new()),
                 authenticated: false,
-                last_active: Instant::now(),
             }),
         };
         self.insert(conn, log)
@@ -432,49 +439,43 @@ impl<S: Stream> Streams<S> {
         log.syslog(Severity::Info, &format!("closing down fd {}", conn.fd));
     }
 
-    fn next_rpc_deadline(&self) -> Option<Instant> {
-        let deadline = self.limits.rpc_record_deadline;
-        let idle = self.limits.idle_timeout;
-        self.conns
-            .iter()
-            .filter_map(|c| match &c.io {
-                Io::Rpc(rpc) => {
-                    let rec = match &rpc.phase {
-                        RpcPhase::Read(rd) => rd.started.map(|s| s + deadline),
-                        RpcPhase::Write(_) => None,
-                    };
-                    let idl = idle.map(|d| rpc.last_active + d);
-                    [rec, idl].into_iter().flatten().min()
-                }
-                _ => None,
-            })
-            .min()
+    fn deadline(&self, c: &Conn<S>) -> Option<Instant> {
+        let (record, idle) = match &c.io {
+            Io::Rpc(rpc) => {
+                let record = match &rpc.phase {
+                    RpcPhase::Read(rd) => rd
+                        .started
+                        .and_then(|s| s.checked_add(self.limits.rpc_record_deadline)),
+                    RpcPhase::Write(_) => None,
+                };
+                let unauth = self.unauth_idle.filter(|_| !rpc.authenticated);
+                (
+                    record,
+                    self.limits.idle_timeout.into_iter().chain(unauth).min(),
+                )
+            }
+            Io::Parked => return None,
+            _ => (None, self.unauth_idle),
+        };
+        let idle = idle.and_then(|d| c.last_active.checked_add(d));
+        record.into_iter().chain(idle).min()
     }
 
-    fn sweep_rpc(&mut self, now: Instant, log: &mut dyn Log) {
-        let deadline = self.limits.rpc_record_deadline;
-        let idle = self.limits.idle_timeout;
+    fn next_deadline(&self) -> Option<Instant> {
+        self.conns.iter().filter_map(|c| self.deadline(c)).min()
+    }
+
+    fn sweep(&mut self, now: Instant, log: &mut dyn Log) {
         let mut i = 0;
         while i < self.conns.len() {
-            let over = match &self.conns[i].io {
-                Io::Rpc(rpc) => {
-                    let record_over = matches!(&rpc.phase, RpcPhase::Read(rd)
-                        if rd.started.is_some_and(|s| now.saturating_duration_since(s) > deadline));
-                    let idle_over =
-                        idle.is_some_and(|d| now.saturating_duration_since(rpc.last_active) > d);
-                    record_over || idle_over
-                }
-                _ => false,
-            };
-            if over {
+            if self.deadline(&self.conns[i]).is_some_and(|d| now > d) {
                 let c = &self.conns[i];
-                log.syslog(
-                    Severity::Info,
-                    &format!(
-                        "RPC record timed out, dropping fd {} from {}",
-                        c.fd, c.addrbuf
-                    ),
-                );
+                let what = match c.ctype {
+                    ConnType::Rpc => "RPC record",
+                    ConnType::Tcp => "TCP connection",
+                };
+                let text = format!("{what} timed out, dropping fd {} from {}", c.fd, c.addrbuf);
+                log.syslog(Severity::Info, &text);
                 self.free_socket(i, log);
             } else {
                 i += 1;
@@ -502,6 +503,7 @@ impl<S: Stream> Streams<S> {
             return;
         };
         let step = if matches!(self.conns[i].io, Io::Rpc(_)) {
+            self.conns[i].last_active = Instant::now();
             self.rpc_step(i)
         } else {
             self.read_step(i, app, log)
@@ -639,7 +641,6 @@ impl<S: Stream> Streams<S> {
                     Ok(0) => return Step::Close,
                     Ok(n) => {
                         rd.started.get_or_insert(now);
-                        rpc.last_active = now;
                         rd.mark_off += n;
                         if rd.mark_off == 4 {
                             let mark = u32::from_be_bytes(rd.mark);
@@ -662,7 +663,6 @@ impl<S: Stream> Streams<S> {
                 match conn.stream.read(&mut rd.record[base..]) {
                     Ok(0) => return Step::Close,
                     Ok(n) => {
-                        rpc.last_active = now;
                         rd.record.truncate(base + n);
                         rd.frag_left -= n;
                     }
@@ -722,6 +722,7 @@ impl<S: Stream> Streams<S> {
                         reply,
                         sent: 0,
                     };
+                    conn.last_active = Instant::now();
                     conn.event = self.new_event();
                     self.conns.push(conn);
                 }
@@ -738,6 +739,7 @@ impl<S: Stream> Streams<S> {
             return;
         };
         let conn = &mut self.conns[i];
+        conn.last_active = Instant::now();
         match &mut conn.io {
             Io::Write {
                 lenbuf,
@@ -764,7 +766,6 @@ impl<S: Stream> Streams<S> {
                 }
             }
             Io::Rpc(rpc) => {
-                rpc.last_active = Instant::now();
                 let finished = {
                     let RpcPhase::Write(w) = &mut rpc.phase else {
                         return;
@@ -1205,6 +1206,7 @@ pub fn run(
     }
     let mut streams: Streams<TcpStream> = Streams::new(max_streams, cap);
     streams.limits = limits;
+    streams.unauth_idle = app.unauth_idle();
     let mut paused = Paused::new(sockets.tcp.len() + sockets.rpc.len());
     let mut pkt = vec![0u8; MAX_DGRAM_SIZE];
     let mut otp_fd = app.otp_wake_fd();
@@ -1240,7 +1242,7 @@ pub fn run(
         let next_deadline = parks
             .iter()
             .map(|p| p.otp.deadline)
-            .chain(streams.next_rpc_deadline())
+            .chain(streams.next_deadline())
             .min();
         let ready = wait(
             pipe,
@@ -1285,7 +1287,7 @@ pub fn run(
             }
         }
         resolve_parks(&mut parks, app, sockets, &mut streams, log);
-        streams.sweep_rpc(Instant::now(), log);
+        streams.sweep(Instant::now(), log);
         match wake {
             #[cfg(feature = "daemon")]
             Wake::Signals(s) => {
@@ -1955,11 +1957,11 @@ mod tests {
             assert_eq!(wire.borrow().out, NO_BYTES);
             assert_eq!(log.take(), NO_LINES);
 
-            t.sweep_rpc(Instant::now(), &mut log);
+            t.sweep(Instant::now(), &mut log);
             assert_eq!(t.len(), 1, "cut {cut}: within the deadline it is left");
             assert_eq!(log.take(), NO_LINES);
 
-            t.sweep_rpc(Instant::now() + deadline + Duration::from_secs(1), &mut log);
+            t.sweep(Instant::now() + deadline + Duration::from_secs(1), &mut log);
             assert!(t.is_empty(), "cut {cut}: past the deadline it closes");
             assert!(wire.borrow().closed);
             assert_eq!(calls.borrow().len(), 0);
@@ -1970,6 +1972,74 @@ mod tests {
             );
             assert_eq!(log.take(), [info(&dropped), info("closing down fd 7")]);
         }
+    }
+
+    #[test]
+    fn unauth_idle_times_a_tcp_request_from_accept_and_its_reply_from_queueing() {
+        let idle = Duration::from_secs(30);
+        let (mut t, id, wire, mut log) = one(100);
+        t.unauth_idle = Some(idle);
+        let k = t.position(id).unwrap();
+        t.conns[k].last_active = Instant::now().checked_sub(Duration::from_secs(20)).unwrap();
+        wire.borrow_mut()
+            .incoming
+            .push_back(Arrival::Bytes(vec![0, 0]));
+        t.read_drive(id, &mut App::default(), &mut log);
+        t.sweep(Instant::now() + Duration::from_secs(11), &mut log);
+        assert!(
+            wire.borrow().closed,
+            "a byte doesn't extend the request's limit"
+        );
+
+        let (mut t, id, wire, mut log) = one(100);
+        t.unauth_idle = Some(idle);
+        let k = t.position(id).unwrap();
+        t.conns[k].io = Io::Parked;
+        t.conns[k].last_active = Instant::now().checked_sub(idle * 2).unwrap();
+        t.resume(id, Reply::Send(b"late".to_vec()), &mut log);
+        t.sweep(Instant::now(), &mut log);
+        assert!(
+            !wire.borrow().closed,
+            "a reply after a long park gets its own limit"
+        );
+    }
+
+    #[test]
+    fn unauth_idle_closes_a_tcp_and_an_unauthenticated_rpc_stream_only() {
+        let (mut t, _, tcp, mut log) = one(100);
+        let (_, rpc, _) = rpc_add(&mut t, 8, 4243, (vec![], false), &mut log);
+        let (authed, session, _) = rpc_add(&mut t, 9, 4244, (vec![], false), &mut log);
+        let k = t.position(authed).unwrap();
+        let Io::Rpc(r) = &mut t.conns[k].io else {
+            unreachable!()
+        };
+        r.authenticated = true;
+        let idle = Duration::from_secs(30);
+        let later = Instant::now() + idle + Duration::from_secs(1);
+        t.sweep(later, &mut log);
+        assert_eq!(t.len(), 3, "unset, as 1.3.0");
+        t.unauth_idle = Some(idle);
+        t.sweep(Instant::now(), &mut log);
+        assert_eq!(t.len(), 3, "within the limit");
+        t.sweep(later, &mut log);
+        assert!(tcp.borrow().closed && rpc.borrow().closed);
+        assert!(!session.borrow().closed);
+        let from = |n| print_addr_port(&peer(n));
+        assert_eq!(
+            log.take(),
+            [
+                info(&format!(
+                    "TCP connection timed out, dropping fd 7 from {}",
+                    from(4242)
+                )),
+                info("closing down fd 7"),
+                info(&format!(
+                    "RPC record timed out, dropping fd 8 from {}",
+                    from(4243)
+                )),
+                info("closing down fd 8"),
+            ]
+        );
     }
 
     #[test]

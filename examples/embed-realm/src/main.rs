@@ -1,5 +1,5 @@
 //! `krb5-embed-realm`: one process, one store, two loops. [`Kadmind::serve`] runs kadmind and
-//! kpasswd on this thread. [`krb5_kdc::serve_all_until`] runs the KDC on another. One [`Shutdown`]
+//! kpasswd on this thread. [`krb5_kdc::serve_all_with`] runs the KDC on another. One [`Shutdown`]
 //! stops both. It is an embedder's skeleton, beside `krb5-otp-kdc`, kept to prove the path against
 //! MIT `kadmin`, `kpasswd`, and `kinit`. It is not a shipped product. A tracing subscriber at info
 //! shows one `admin` event per kadm5 operation and per password change.
@@ -90,9 +90,11 @@ fn main() {
     }
     let specs = LogSpecs::load("admin_server");
     klog::init(&progname, &specs.specs, specs.debug);
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter("krb5_kdc=info,krb5_admin=info")
-        .try_init();
+    let filter = "krb5_kdc=info,krb5_admin=info";
+    #[cfg(feature = "test-hooks")]
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(filter));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
     // The profile names the realm. A missing database is created; a present one is opened.
     let paths = KdcPaths::resolve(None)
@@ -187,6 +189,13 @@ fn main() {
     if let Some(events) = &hooks.events {
         kadmind = kadmind.with_events(events.clone());
     }
+    let mut kdc_opts = krb5_kdc::KdcServeOptions::default();
+    kdc_opts.limits = kdc_limits;
+    #[cfg(feature = "test-hooks")]
+    if let Some(idle) = hooks.idle_timeout {
+        kadmind = kadmind.with_unauth_idle_timeout(idle);
+        kdc_opts.idle_timeout = Some(idle);
+    }
     let preauth_lines = {
         let mut g = load_store.write().unwrap_or_else(PoisonError::into_inner);
         let pkinit_failure = g.init_pkinit(&profile);
@@ -201,8 +210,8 @@ fn main() {
         klog::syslog(severity, &line);
     }
 
-    // One `Shutdown`. SIGTERM and SIGINT set its flag, which the KDC loop polls. Kadmind waits on
-    // the pipe, so a watcher calls `trigger` within 100 ms of the flag.
+    // One `Shutdown`: SIGTERM and SIGINT set its flag, a watcher triggers it within 100 ms, and
+    // both loops wake on its pipe.
     let stop = Shutdown::new();
     let flagged = stop.stop_flag();
     for sig in STOP_SIGNALS {
@@ -221,12 +230,11 @@ fn main() {
         }
         trigger.trigger();
     });
-    let kdc_flag = Arc::clone(&flagged);
     let kdc_stop = stop.clone();
     let kdc = thread::spawn(move || {
         let log = krb5_kdc::KdcLog::process();
         let served =
-            krb5_kdc::serve_all_until(kdc_store, kdc_udp, kdc_tcp, kdc_flag, kdc_limits, &log);
+            krb5_kdc::serve_all_with(kdc_store, kdc_udp, kdc_tcp, &kdc_stop, kdc_opts, &log);
         if served.is_err() {
             kdc_stop.trigger();
         }

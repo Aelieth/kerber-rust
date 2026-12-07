@@ -52,14 +52,12 @@ type Served = (SocketAddr, SocketAddr, SharedDump, Shutdown, JoinHandle<()>);
 
 fn serving_with_store() -> Served {
     let (store, acl) = bootstrap_documented().unwrap();
-    serving_store(store, acl, None)
+    serving_store(store, acl, Box::new(|k| k))
 }
 
-fn serving_store(
-    store: PrincipalStore,
-    acl: krb5_kdc::Acl,
-    events: Option<Arc<dyn AdminEvents>>,
-) -> Served {
+type Setup = Box<dyn FnOnce(Kadmind) -> Kadmind + Send>;
+
+fn serving_store(store: PrincipalStore, acl: krb5_kdc::Acl, setup: Setup) -> Served {
     let shared = krb5_kdc::shared_dump(store);
     let served_store = Arc::clone(&shared);
     let kpasswd = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -68,10 +66,8 @@ fn serving_store(
     let stop = Shutdown::new();
     let flag = stop.clone();
     let served = std::thread::spawn(move || {
-        let mut kadmind = Kadmind::new(served_store, test_cfg(acl, Services::DAEMON)).unwrap();
-        if let Some(events) = events {
-            kadmind = kadmind.with_events(events);
-        }
+        let mut kadmind =
+            setup(Kadmind::new(served_store, test_cfg(acl, Services::DAEMON)).unwrap());
         let listeners =
             Listeners::from_sockets(Vec::new(), vec![kpasswd], vec![rpc], Programs::BOTH);
         kadmind.serve(&listeners, &flag).unwrap();
@@ -406,7 +402,9 @@ fn admin_events_carry_the_peer_and_where_a_refusal_was_made() {
         },
     ];
     let events = Arc::new(Recorded::default());
-    let (kpasswd, rpc, shared, flag, served) = serving_store(store, acl, Some(events.clone()));
+    let sink: Arc<dyn AdminEvents> = events.clone();
+    let setup: Setup = Box::new(move |k| k.with_events(sink));
+    let (kpasswd, rpc, shared, flag, served) = serving_store(store, acl, setup);
     for req in reqs {
         let mut c = connect(kpasswd);
         c.write_all(&req).unwrap();
@@ -455,4 +453,21 @@ fn admin_events_carry_the_peer_and_where_a_refusal_was_made() {
             (kadm5, "kadm5_init", &admin, None, Done, 0),
         ]
     );
+}
+
+#[test]
+fn unauth_idle_closes_kpasswd_and_unauthenticated_rpc_but_not_a_session() {
+    krb5_config::isolate_test_krb5();
+    let (store, acl) = bootstrap_documented().unwrap();
+    let idle = Duration::from_millis(400);
+    let setup: Setup = Box::new(move |k| k.with_unauth_idle_timeout(idle));
+    let (kpasswd, rpc, store, flag, served) = serving_store(store, acl, setup);
+    let mut session = connect(rpc);
+    let (mut ctx, handle, seq) = agss_session(&mut session, &store);
+    let (mut tcp, mut anon) = (connect(kpasswd), connect(rpc));
+    std::thread::sleep(idle * 3);
+    assert!(closed(&mut tcp), "kpasswd TCP");
+    assert!(closed(&mut anon), "RPC with no GSS context");
+    agss_data_call(&mut session, &mut ctx, &handle, 2, 13, seq.wrapping_add(1));
+    stop(&flag, served);
 }

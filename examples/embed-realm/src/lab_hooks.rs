@@ -1,9 +1,11 @@
-//! Lab hooks (`test-hooks`): `--events FILE` appends one line per KDC audit call and admin event.
+//! Lab hooks (`test-hooks`): `--events FILE` appends one line per KDC audit call and admin event;
+//! `--idle-timeout SECS` sets the KDC's and kadmind's idle limits.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use krb5_admin::{AdminEvent, AdminEvents};
 use krb5_kdc::{AuditState, KdcAudit};
@@ -12,6 +14,7 @@ use krb5_types::{HostAddress, PrincipalName};
 #[derive(Default)]
 pub struct Hooks {
     pub events: Option<Arc<EventsFile>>,
+    pub idle_timeout: Option<Duration>,
 }
 
 impl Hooks {
@@ -29,6 +32,11 @@ impl Hooks {
                     crate::cannot_start(progname, &format!("{e} while opening {path}"))
                 });
                 hooks.events = Some(file);
+            } else if arg == "--idle-timeout" {
+                let Some(secs) = args.next().and_then(|v| v.parse().ok()) else {
+                    crate::cannot_start(progname, "--idle-timeout needs whole seconds");
+                };
+                hooks.idle_timeout = Some(Duration::from_secs(secs));
             } else {
                 rest.push(arg);
             }

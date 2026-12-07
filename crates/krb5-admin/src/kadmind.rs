@@ -243,6 +243,7 @@ pub struct Kadmind {
     pwqual: Vec<Arc<dyn Pwqual>>,
     hooks: Vec<Arc<dyn Kadm5Hook>>,
     events: Option<Arc<dyn AdminEvents>>,
+    unauth_idle: Option<Duration>,
 }
 
 impl Kadmind {
@@ -316,6 +317,7 @@ impl Kadmind {
             pwqual: cfg.pwqual,
             hooks: cfg.hooks,
             events: None,
+            unauth_idle: None,
         })
     }
 
@@ -334,6 +336,14 @@ impl Kadmind {
     #[must_use]
     pub fn with_events(mut self, events: Arc<dyn AdminEvents>) -> Self {
         self.events = Some(events);
+        self
+    }
+
+    /// kpasswd TCP: as `KdcServeOptions::idle_timeout`.
+    /// RPC before GSS: closed after this with no byte; the record deadline stays.
+    #[must_use]
+    pub fn with_unauth_idle_timeout(mut self, idle: Duration) -> Self {
+        self.unauth_idle = Some(idle);
         self
     }
 
@@ -411,6 +421,10 @@ impl Dispatch for Kadmind {
                 Reply::Failed(e.to_string())
             }
         }
+    }
+
+    fn unauth_idle(&self) -> Option<Duration> {
+        self.unauth_idle
     }
 
     fn make_toolong_error(&mut self) -> Result<Vec<u8>, String> {
