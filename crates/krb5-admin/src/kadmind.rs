@@ -405,6 +405,7 @@ impl Dispatch for Kadmind {
             here,
         ) {
             Ok(reply) => Reply::Send(reply),
+            Err(crate::Error::Reported) => Reply::Nothing,
             Err(e) => {
                 let suffix = if is_tcp {
                     WHILE_DISPATCHING_TCP

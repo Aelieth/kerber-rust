@@ -196,7 +196,7 @@ pub enum Error {
     ProcUnavail,
     #[error("{0}")]
     Inner(String),
-    /// Already logged as MIT's kpropd logs it.
+    /// Already logged where it happened.
     #[error("")]
     Reported,
 }

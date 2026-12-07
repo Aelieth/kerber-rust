@@ -379,6 +379,17 @@ fn kpasswd_log_line(setpw: bool, from: &str, client: &str, target: &str, text: &
     }
 }
 
+fn dropped(error: &str) -> Error {
+    tracing::debug!(
+        event = krb5_log::events::ADMIN,
+        component = "krb5-admin",
+        outcome = "error",
+        error,
+        detail = "kpasswd_drop",
+    );
+    Error::Reported
+}
+
 /// `Err` sends nothing.
 pub(crate) fn handle_kpasswd_from(
     store: &SharedStore,
@@ -413,10 +424,10 @@ pub(crate) fn handle_kpasswd_from(
     // Stricter than MIT, against reflection: a reply (CVE-2002-2443), or
     // over UDP an AP-REQ that won't decode, gets no answer.
     if ap_len == 0 || is_app_tag(ap_req, 15) || is_app_tag(ap_req, 30) {
-        return Err(Error::Inner("Invalid message type".into()));
+        return Err(dropped("Invalid message type"));
     }
     if udp && let Err(e) = decode::<krb5_types::ApReq>(ap_req) {
-        return Err(Error::Inner(e.to_string()));
+        return Err(dropped(&e.to_string()));
     }
     let priv_raw = &raw[6 + ap_len..];
     let (store_realm, changepw) = {

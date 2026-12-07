@@ -161,6 +161,34 @@ fn a_kpasswd_ap_req_that_wont_decode_gets_mits_result_3_over_tcp() {
 }
 
 #[test]
+fn kpasswd_drops_against_reflection_log_no_error_line() {
+    use krb5_kdc::net_server::{Dispatch as _, Log, Reply};
+    struct Lines(Vec<String>);
+    impl Log for Lines {
+        fn syslog(&mut self, _: krb5_log::klog::Severity, msg: &str) {
+            self.0.push(msg.to_owned());
+        }
+    }
+    let (store, acl) = bootstrap_documented().unwrap();
+    let shared = krb5_kdc::shared_dump(store);
+    let mut kadmind = Kadmind::new(shared, test_cfg(acl, Services::DAEMON)).unwrap();
+    let (here, peer) = (
+        "127.0.0.1:464".parse().unwrap(),
+        "127.0.0.1:5000".parse().unwrap(),
+    );
+    let mut log = Lines(Vec::new());
+    let errors = krb5_kdc::testrealm::errors_logged(|| {
+        for (ap, tcp) in [(&[0, 1, 2, 3][..], false), (&[], false), (&[], true)] {
+            let req = krb5_admin::encode_kpasswd_req(ap, b"x");
+            let reply = kadmind.dispatch(here, peer, &req, tcp, &mut log);
+            assert!(matches!(reply, Reply::Nothing));
+        }
+    });
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(log.0.is_empty(), "{:?}", log.0);
+}
+
+#[test]
 fn a_kadm5_connection_stays_between_calls() {
     let (_, rpc, flag, served) = serving();
     let mut c = connect(rpc);

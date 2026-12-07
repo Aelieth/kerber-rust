@@ -19,6 +19,12 @@ use krb5_protocol::{
 use krb5_testkit::scratch_dir;
 use krb5_types::{ChangePasswdData, PrincipalName};
 
+fn klog_serial() -> std::sync::MutexGuard<'static, ()> {
+    static KLOG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    KLOG.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn kpasswd_answer(
     store: &krb5_kdc::SharedDump,
     acl: &krb5_kdc::Acl,
@@ -43,6 +49,7 @@ fn kpasswd_answer(
 fn kpasswd_ticket_with_a_forged_cleartext_server_is_served_under_the_changepw_key() {
     use krb5_protocol::unwrap_krb_priv_ex;
 
+    let _klog = klog_serial();
     krb5_config::isolate_test_krb5();
     let (store, acl) = bootstrap_documented().expect("bootstrap");
     let user = PrincipalName::new(PrincipalName::NT_PRINCIPAL, [TEST_USER]);
@@ -119,6 +126,7 @@ fn kpasswd_setpw_log_prints_the_client_cut_to_the_targets_length() {
     use krb5_kdc::testrealm::TEST_REALM;
     use krb5_types::ChangePasswdData;
 
+    let _klog = klog_serial();
     krb5_config::isolate_test_krb5();
     let dir = scratch_dir("ra4-kpasswd-setpw-log");
     let log = dir.join("kadmind.log");
@@ -174,6 +182,7 @@ fn kpasswd_setpw_log_prints_the_client_cut_to_the_targets_length() {
 fn kpasswd_logs_the_code_text_for_an_empty_password_and_the_module_sentence_for_a_name_match() {
     use krb5_protocol::unwrap_krb_priv_ex;
 
+    let _klog = klog_serial();
     krb5_config::isolate_test_krb5();
     let dir = scratch_dir("kn-kpasswd-empty-log");
     let log = dir.join("kadmind.log");
@@ -285,6 +294,7 @@ fn kpasswd_answers_only_an_ap_req_that_decodes() {
     use krb5_kdc::shared_dump as shared_store;
     use krb5_types::KrbError;
 
+    let _klog = klog_serial();
     krb5_config::isolate_test_krb5();
 
     let (store, acl) = bootstrap_documented().unwrap();
@@ -303,11 +313,7 @@ fn kpasswd_answers_only_an_ap_req_that_decodes() {
         kpasswd_answer(&shared, &acl, &conf, &replay, req)
     };
     let junk = answer(&encode_kpasswd_req(&[0, 1, 2, 3], b"x"));
-    assert!(
-        junk.expect_err("no answer")
-            .to_string()
-            .contains("DER decode failed")
-    );
+    assert_eq!(junk, Err(krb5_admin::Error::Reported));
 
     let ap = encode(&ap).expect("encode ap");
     // The field's KH.4 probe (harness/field/lib/udp-send.py ap-req KERBER.TEST).
@@ -338,6 +344,7 @@ fn kpasswd_answers_only_an_ap_req_that_decodes() {
 fn kpasswd_ap_req_fills_datagram_is_bailout() {
     use krb5_kdc::shared_dump as shared_store;
 
+    let _klog = klog_serial();
     krb5_config::isolate_test_krb5();
 
     let (store, acl) = bootstrap_documented().unwrap();
@@ -356,6 +363,7 @@ fn kpasswd_ap_req_fills_datagram_is_bailout() {
 
 #[test]
 fn kpasswd_stamps_kadmind_not_the_client() {
+    let _klog = klog_serial();
     krb5_config::isolate_test_krb5();
     let (store, acl) = bootstrap_documented().expect("bootstrap");
     let user = PrincipalName::new(PrincipalName::NT_PRINCIPAL, [TEST_USER]);
@@ -495,6 +503,7 @@ fn kpasswd_request_naming_a_receiver_the_server_does_not_have_is_refused() {
     use krb5_crypto::{ProtocolKey, decrypt};
     use krb5_types::HostAddress;
 
+    let _klog = klog_serial();
     krb5_config::isolate_test_krb5();
     let inet = |o: [u8; 4]| HostAddress {
         addr_type: HostAddress::ADDRTYPE_INET,
@@ -563,6 +572,7 @@ fn kpasswd_ticket_sealed_in_a_later_changepw_key_is_refused() {
     use krb5_kdc::{bootstrap_realm_with_kdc_conf, decrypt_ticket_part};
     use krb5_types::{OctetString, ku};
 
+    let _klog = klog_serial();
     krb5_config::isolate_test_krb5();
     let kdc = krb5_config::KdcConf::parse(
         r"
@@ -641,6 +651,7 @@ fn setpw_without_a_target_is_malformed() {
     use krb5_kdc::shared_dump as shared_store;
     use krb5_protocol::unwrap_krb_priv_ex;
 
+    let _klog = klog_serial();
     krb5_config::isolate_test_krb5();
 
     let (store, acl) = bootstrap_documented().unwrap();

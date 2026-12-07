@@ -127,14 +127,16 @@ kdcmark echo
 check KH.4.probe "^probe: sent [0-9]+ bytes, reply [0-9]+ bytes, version 1, AP-REP length 0, KRB-ERROR 60, result 3 'Failed reading application request'\$" run client2 "python3 \$HOME/kh/udp-send.py kdc.kerber.test ap-req $REALM"
 ours KH.4.echo '^echo: sent the reply back \([0-9]+ bytes\), no reply in 3 s$' '^echo: .*'
 kdcsince echo 'dispatching'
-ours KH.4.log 'Invalid message type - while dispatching \(udp\)$' '.*dispatching.*'
+host "printf 'dispatching lines: %s, read rc %s\n' \"\$(grep -c dispatching $(printf %q "$LAST_OUT"))\" $LAST_RC"
+ours KH.4.log '^dispatching lines: 0, read rc 0$' '^dispatching lines: [0-9]+'
 
 section "KH.4 an AP-REQ of one zero byte, which doesn't decode: MIT answers it (INFO), ours does not"
 kdcmark junk
 run client2 "python3 \$HOME/kh/udp-send.py kdc.kerber.test junk"
 ours KH.4.junk '^probe: sent 8 bytes, no reply in 3 s$' '^probe: .*'
 kdcsince junk 'dispatching'
-ours KH.4.junk-log '^DER decode failed: .* - while dispatching \(udp\)$' '.*dispatching.*'
+host "printf 'dispatching lines: %s, read rc %s\n' \"\$(grep -c dispatching $(printf %q "$LAST_OUT"))\" $LAST_RC"
+ours KH.4.junk-log '^dispatching lines: 0, read rc 0$' '^dispatching lines: [0-9]+'
 
 section "KH.3 kadmin/changepw (LOCKDOWN_KEYS) sets its own password with an INITIAL ticket: MIT allows it (INFO); ours 5, kvno kept"
 check KH.3.setup "^Password for \"kadmin/changepw@$R\" changed\\.\$" runin kdc "alice's password ($ALICE), twice" "sudo kadmin.local -q 'cpw kadmin/changepw' 2>&1" < <(twice "$ALICE")

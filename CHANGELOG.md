@@ -31,6 +31,7 @@ any other `###` heading.
 
 - **ci.** serde_json 1.0.157 (RUSTSEC-2026-0649, -0650: we parse no JSON); pin-project-lite 0.2.19.
 - **admin.** A kpasswd datagram whose AP-REQ doesn't decode gets no answer, against reflection.
+- **admin.** kpasswd's reflection drops (a reply sent back, a UDP AP-REQ that won't decode) log at debug.
 - **asn1/crypto.** A failed ASN.1 decode or a decrypt logs at debug; our own stored data's at error.
 - **admin/kdc/protocol.** An ACL denial, a refused AP-REQ and a refused AUTH_GSSAPI context log at debug.
 
