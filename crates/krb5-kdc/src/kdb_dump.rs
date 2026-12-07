@@ -365,7 +365,9 @@ impl DumpPrincipal {
                 });
                 continue;
             };
-            let raw = kdb_decrypt_key(mkey, &key_slot.contents)?;
+            let raw = kdb_decrypt_key(mkey, &key_slot.contents).inspect_err(|e| {
+                crate::error::stored_key_error("dump key", e);
+            })?;
             let key = ProtocolKey::from_bytes(etype, &raw)
                 .map_err(|e| DumpError::Crypto(e.to_string()))?;
             let (salt_type, kdb_salt) = if kd.ver >= 2 && kd.slots.len() >= 2 {
@@ -1665,7 +1667,7 @@ fn hist_from_tl(tl: &[TlData], mkey: &ProtocolKey) -> Result<Vec<KeyEntry>, Dump
     decode_hist(&t.contents, mkey)
 }
 
-fn decode_hist(b: &[u8], mkey: &ProtocolKey) -> Result<Vec<KeyEntry>, DumpError> {
+pub(crate) fn decode_hist(b: &[u8], mkey: &ProtocolKey) -> Result<Vec<KeyEntry>, DumpError> {
     if b.len() < 4 {
         return Err(DumpError::Format("short 0x4B04 hist tl_data".into()));
     }
@@ -1689,7 +1691,10 @@ fn decode_hist(b: &[u8], mkey: &ProtocolKey) -> Result<Vec<KeyEntry>, DumpError>
         let enc = &b[i..i + ln];
         i += ln;
         let et = EncryptionType::known(etype).map_err(|e| DumpError::Crypto(e.to_string()))?;
-        let raw = kdb_decrypt_key(mkey, enc).map_err(|e| DumpError::Crypto(e.to_string()))?;
+        let raw = kdb_decrypt_key(mkey, enc).map_err(|e| {
+            crate::error::stored_key_error("dump history key", &e);
+            DumpError::Crypto(e.to_string())
+        })?;
         let key =
             ProtocolKey::from_bytes(et, &raw).map_err(|e| DumpError::Crypto(e.to_string()))?;
         out.push(KeyEntry::new(et, key, kvno));

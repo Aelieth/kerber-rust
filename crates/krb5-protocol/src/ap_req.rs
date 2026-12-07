@@ -38,7 +38,6 @@ impl From<&krb5_types::EncKdcRepPart> for TicketTimes {
 }
 
 // MIT: `krb5int_validate_times` (lib/krb5/krb/valid_times.c:36-57)
-// No starttime: gated by authtime, not unchecked.
 pub fn validate_times(times: &TicketTimes, now: &KerberosTime, skew: i64) -> Result<(), Error> {
     let start = times.starttime.as_ref().unwrap_or(&times.authtime);
     if now.delta_seconds(start) < skew.saturating_neg() {
@@ -413,23 +412,14 @@ pub fn verify_ap_req_ex(
     let started = Instant::now();
     let result = verify_inner(raw, params, replay, app_cksum);
     let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    match &result {
-        Ok(_) => tracing::debug!(
-            event = krb5_log::events::PROTOCOL_AP,
-            correlation_id = krb5_log::current_correlation_id(),
-            component = "krb5-protocol",
-            duration_us,
-            outcome = "ok",
-        ),
-        Err(e) => tracing::error!(
-            event = krb5_log::events::PROTOCOL_AP,
-            correlation_id = krb5_log::current_correlation_id(),
-            component = "krb5-protocol",
-            duration_us,
-            outcome = "error",
-            error = %e,
-        ),
-    }
+    tracing::debug!(
+        event = krb5_log::events::PROTOCOL_AP,
+        correlation_id = krb5_log::current_correlation_id(),
+        component = "krb5-protocol",
+        duration_us,
+        outcome = if result.is_ok() { "ok" } else { "error" },
+        error = result.as_ref().err().map(tracing::field::display),
+    );
     result
 }
 

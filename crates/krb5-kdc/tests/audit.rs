@@ -129,7 +129,14 @@ fn a_refusal_carries_its_code_peer_and_ticket_client() {
     };
     let wrong = store.krbtgt().unwrap().best_key().unwrap().key.clone();
     let pa = Some(vec![pa_enc_timestamp(&wrong).unwrap()]);
-    let got = send(encode(&as_req(user(), TEST_REALM, 2011, pa).unwrap()).unwrap());
+    let wire = encode(&as_req(user(), TEST_REALM, 2011, pa).unwrap()).unwrap();
+    let mut got = Vec::new();
+    let logged = krb5_kdc::testrealm::errors_logged(|| got = send(wire));
+    assert_eq!(
+        logged,
+        Vec::<String>::new(),
+        "a wrong password is the peer's: no ERROR"
+    );
     let [(true, seed), (false, last)] = got.as_slice() else {
         panic!("{got:?}")
     };

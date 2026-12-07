@@ -517,7 +517,7 @@ fn agss_init(
     let (mut gctx, out_tok) = match accepted {
         Ok(v) => v,
         Err(e) => {
-            tracing::error!(
+            tracing::debug!(
                 event = krb5_log::events::ADMIN,
                 component = "krb5-admin",
                 outcome = "error",

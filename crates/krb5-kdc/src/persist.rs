@@ -207,7 +207,7 @@ enum DbFormat {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum KdbVersion {
+pub(crate) enum KdbVersion {
     /// KDB1 omits lock and expiry; KDB2 leads with SPAKE; KDB3 has both.
     V1,
     V2,
@@ -1168,7 +1168,7 @@ pub fn load_dump_with_stash_path(
     load_dump_with_stash(text, &krb5_protocol::read_stash_file(stash_path)?)
 }
 
-fn load_kdb_blob(
+pub(crate) fn load_kdb_blob(
     blob: &[u8],
     version: KdbVersion,
     stash: &[u8],
@@ -1177,9 +1177,10 @@ fn load_kdb_blob(
         .map_err(|e| PersistError::Crypto(e.to_string()))?;
     let usage = KeyUsage::new(2).map_err(|e| PersistError::Crypto(e.to_string()))?;
     let body = blob.get(4..).unwrap_or_default();
-    let plain = zeroize::Zeroizing::new(
-        decrypt(&master, usage, body).map_err(|e| PersistError::Crypto(e.to_string()))?,
-    );
+    let plain = zeroize::Zeroizing::new(decrypt(&master, usage, body).map_err(|e| {
+        crate::error::stored_key_error("database", &e);
+        PersistError::Crypto(e.to_string())
+    })?);
     parse_plain(&plain, version == KdbVersion::V2, version == KdbVersion::V3)
 }
 

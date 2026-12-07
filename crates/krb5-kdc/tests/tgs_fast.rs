@@ -594,6 +594,35 @@ fn tgs_fast_explicit_armor_is_preauth_failed() {
 }
 
 #[test]
+fn a_refused_armored_tgs_is_fast_wrapped_and_logs_no_error() {
+    let (store, _) = bootstrap_documented().expect("bootstrap");
+    let cname = PrincipalName::new(PrincipalName::NT_PRINCIPAL, [TEST_USER]);
+    let issued = issue_tgt_password(&store, TEST_USER, TEST_USER_PASSWORD, 876);
+    let nosuch = PrincipalName::new(PrincipalName::NT_SRV_HST, ["host", "nosuch.kerber.test"]);
+    let ticket = issued.rep.0.ticket.clone();
+    let session = &issued.session_key;
+    let mut tgs = tgs_req(ticket, session, TEST_REALM, &cname, nosuch, TEST_REALM, 877).unwrap();
+    let inner = tgs.0.req_body.clone();
+    wrap_tgs_fast(&mut tgs, session, inner).expect("TGS FAST");
+    let mut got = None;
+    let logged = krb5_kdc::testrealm::errors_logged(|| {
+        got = krb5_kdc::issue_tgs(&store, &tgs).err();
+    });
+    assert_eq!(logged, Vec::<String>::new());
+    let Some(Error::Protocol {
+        code,
+        e_data: Some(ed),
+        ..
+    }) = got
+    else {
+        panic!("{got:?}")
+    };
+    assert_eq!(code, err::S_PRINCIPAL_UNKNOWN);
+    let method: krb5_types::MethodData = decode(&ed).expect("METHOD-DATA");
+    assert!(method.iter().any(|p| p.padata_type == pa::FX_FAST));
+}
+
+#[test]
 fn tgs_fast_without_subkey_is_preauth_failed() {
     let (store, _) = bootstrap_documented().expect("bootstrap");
     let cname = PrincipalName::new(PrincipalName::NT_PRINCIPAL, [TEST_USER]);

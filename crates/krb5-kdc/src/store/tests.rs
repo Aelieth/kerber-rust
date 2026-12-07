@@ -481,3 +481,82 @@ fn randkey_principals_hold_des3_keys_of_odd_parity() {
     assert!(odd_parity(des3.key.as_bytes()), "cpw -randkey");
     assert_eq!(rekeyed.len(), 1);
 }
+
+#[test]
+fn a_peer_caused_failure_logs_no_error_and_a_stored_key_one_does() {
+    use crate::kdb_dump::{DumpKeyData, DumpKeySlot, DumpPrincipal};
+    use crate::testrealm::errors_logged;
+    use krb5_crypto::{KeyUsage, ProtocolKey};
+
+    let aes = EncryptionType::Aes256CtsHmacSha196;
+    let mkey = ProtocolKey::from_bytes(aes, &[7; 32]).unwrap();
+    let sealed = krb5_crypto::kdb_encrypt_key(&random_key(aes).unwrap(), &[1; 32]).unwrap();
+    let usage = KeyUsage::new(2).unwrap();
+    let (_, acl) = crate::testrealm::bootstrap_documented().unwrap();
+    let quiet = errors_logged(|| {
+        assert!(krb5_crypto::decrypt(&mkey, usage, &sealed[2..]).is_err());
+        assert_eq!(crate::preauth::decode_edata_padata(&[]), Vec::new());
+        let actor = format!("user@{TEST_REALM_STR}");
+        assert!(acl.check(&actor, crate::AdminOp::Create, None).is_err());
+        let replay = krb5_protocol::ReplayCache::new();
+        assert!(krb5_protocol::verify_ap_req(&[0x6e, 0], &mkey, &replay).is_err());
+    });
+    assert_eq!(quiet, Vec::<String>::new());
+
+    let princ = DumpPrincipal {
+        db_len: 0,
+        name: format!("user@{TEST_REALM_STR}"),
+        attributes: 0,
+        max_life: 0,
+        max_renewable_life: 0,
+        expiration: 0,
+        pw_expiration: 0,
+        last_success: 0,
+        last_failed: 0,
+        fail_auth_count: 0,
+        tl_data: Vec::new(),
+        keys: vec![DumpKeyData {
+            ver: 1,
+            kvno: 1,
+            slots: vec![DumpKeySlot {
+                ty: 18,
+                contents: sealed.clone(),
+            }],
+        }],
+        e_data: Vec::new(),
+        line: 0,
+    };
+    let len = u16::try_from(sealed.len()).unwrap();
+    let hist = [
+        &[0, 0, 0, 1, 0, 0, 0, 18, 0, 0, 0, 1][..],
+        &len.to_be_bytes(),
+        &sealed,
+    ]
+    .concat();
+    let words = [1u32, 1, 1, 1, 18, 1, u32::from(len)];
+    let pad = vec![0; (4 - sealed.len() % 4) % 4];
+    let xdr = [words.map(u32::to_be_bytes).concat(), sealed.clone(), pad].concat();
+    let loud = errors_logged(|| {
+        assert!(krb5_crypto::encrypt_with_confounder(&mkey, usage, &[0; 3], b"x").is_err());
+        assert!(super::keys::open_wrap(Some(&mkey), &sealed).is_err());
+        let v3 = crate::persist::KdbVersion::V3;
+        assert!(crate::persist::load_kdb_blob(&[0; 40], v3, &[9; 32]).is_err());
+        assert!(princ.into_principal(&mkey).is_err());
+        assert!(crate::kdb_dump::decode_hist(&hist, &mkey).is_err());
+        let mut r = super::iprop_xdr::XdrIn::new(&xdr);
+        assert!(super::iprop_xdr::decode_keydata(&mut r, Some(&mkey)).is_err());
+    });
+    let whats: Vec<_> = loud
+        .iter()
+        .map(|l| l.split("what=\"").nth(1).and_then(|w| w.split('"').next()))
+        .collect();
+    assert!(loud[0].contains("component=\"krb5-crypto\""), "{loud:?}");
+    let sites = [
+        "old key",
+        "database",
+        "dump key",
+        "dump history key",
+        "iprop key",
+    ];
+    assert_eq!(whats[1..], sites.map(Some), "{loud:?}");
+}

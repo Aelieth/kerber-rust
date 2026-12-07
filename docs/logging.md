@@ -31,7 +31,9 @@ shared with MIT may carry it (settled live beside MIT 1.22.2's
 `krb5kdc` and `kadmind`). Each program filters the stream with its own
 filter: `warn,krb5_kdc=info,krb5_admin=info` for `krb5kdc`, `kadmind` and
 `kpropd`. Library events from crypto, ASN.1 and protocol, and the KDC's
-own bookkeeping, are `debug`; their warnings and errors show. One `info` record remains per AS or TGS
+own bookkeeping, are `debug`. A failed decode or decrypt is `debug` too, since a peer can cause one;
+a stored key that won't decrypt is an `error` from the KDC. Other library warnings and errors show.
+One `info` record remains per AS or TGS
 request and per kadm5 or kpasswd operation, in each output. The daemon
 log and a klog sink get the MIT-format line. The KDC's JSON stream and
 an embed subscriber get one `kdc.issue`, with `duration_us` on a success

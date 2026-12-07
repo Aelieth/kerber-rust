@@ -442,7 +442,7 @@ fn decode_princ(r: &mut XdrIn<'_>) -> Result<(PrincipalName, String), XdrError> 
 /// Key version past 2 refuses the update.
 /// A decrypt failure refuses the update.
 /// No master key tries the ciphertext raw.
-fn decode_keydata(
+pub(super) fn decode_keydata(
     r: &mut XdrIn<'_>,
     mkey: Option<&ProtocolKey>,
 ) -> Result<(Vec<KeyEntry>, Vec<OpaqueKey>), XdrError> {
@@ -484,7 +484,10 @@ fn decode_keydata(
             continue;
         };
         let raw = if let Some(m) = mkey {
-            kdb_decrypt_key(m, raw_enc).map_err(|e| XdrError::Invalid(e.to_string()))?
+            kdb_decrypt_key(m, raw_enc).map_err(|e| {
+                crate::error::stored_key_error("iprop key", &e);
+                XdrError::Invalid(e.to_string())
+            })?
         } else {
             zeroize::Zeroizing::new(raw_enc.clone())
         };

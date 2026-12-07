@@ -185,6 +185,16 @@ impl From<crate::persist::PersistError> for Error {
     }
 }
 
+pub(crate) fn stored_key_error(what: &'static str, e: &krb5_crypto::Error) {
+    tracing::error!(
+        event = krb5_log::events::CRYPTO_DECRYPT,
+        component = "krb5-kdc",
+        outcome = "error",
+        what,
+        error = %e,
+    );
+}
+
 fn strerror(e: &std::io::Error) -> String {
     let text = e.to_string();
     match e.raw_os_error() {

@@ -127,8 +127,8 @@ fn emit(
     err: Option<&Error>,
 ) {
     let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    if let Some(e) = err {
-        tracing::error!(
+    match err {
+        Some(e) if event != krb5_log::events::ASN1_DECODE => tracing::error!(
             event,
             correlation_id,
             component = "krb5-asn1",
@@ -137,16 +137,16 @@ fn emit(
             duration_us,
             outcome = "error",
             error = %e,
-        );
-    } else {
-        tracing::debug!(
+        ),
+        _ => tracing::debug!(
             event,
             correlation_id,
             component = "krb5-asn1",
             pdu,
             byte_len,
             duration_us,
-            outcome = "ok",
-        );
+            outcome = if err.is_some() { "error" } else { "ok" },
+            error = err.map(tracing::field::display),
+        ),
     }
 }

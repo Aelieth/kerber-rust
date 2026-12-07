@@ -686,8 +686,8 @@ fn emit(
     err: Option<&Error>,
 ) {
     let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    if let Some(e) = err {
-        tracing::error!(
+    match err {
+        Some(e) if event != krb5_log::events::CRYPTO_DECRYPT => tracing::error!(
             event,
             correlation_id,
             component = "krb5-crypto",
@@ -696,17 +696,17 @@ fn emit(
             duration_us,
             outcome = "error",
             error = %e,
-        );
-    } else {
-        tracing::debug!(
+        ),
+        _ => tracing::debug!(
             event,
             correlation_id,
             component = "krb5-crypto",
             etype = etype.to_iana(),
             key_usage = usage.map(KeyUsage::get),
             duration_us,
-            outcome = "ok",
-        );
+            outcome = if err.is_some() { "error" } else { "ok" },
+            error = err.map(tracing::field::display),
+        ),
     }
 }
 
