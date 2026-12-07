@@ -25,7 +25,9 @@ use krb5_kdc::{
 };
 use krb5_log::klog::{self, Severity};
 use krb5_protocol::{AcceptorConfig, ReplayCache};
+use krb5_types::HostAddress;
 
+use crate::events::{AdminEvents, set_thread_events};
 use crate::kadm5::{
     AclSlot, AuthCell, IpropResync, Kadm5Auth, Kadm5AuthConfig, Kadm5Conn, snapshot,
 };
@@ -240,6 +242,7 @@ pub struct Kadmind {
     log: Arc<dyn AdminLog>,
     pwqual: Vec<Arc<dyn Pwqual>>,
     hooks: Vec<Arc<dyn Kadm5Hook>>,
+    events: Option<Arc<dyn AdminEvents>>,
 }
 
 impl Kadmind {
@@ -312,6 +315,7 @@ impl Kadmind {
             log: cfg.log,
             pwqual: cfg.pwqual,
             hooks: cfg.hooks,
+            events: None,
         })
     }
 
@@ -324,6 +328,12 @@ impl Kadmind {
     #[must_use]
     pub fn report_unhandled(mut self, report: UnhandledRpc) -> Self {
         self.report = Some(report);
+        self
+    }
+
+    #[must_use]
+    pub fn with_events(mut self, events: Arc<dyn AdminEvents>) -> Self {
+        self.events = Some(events);
         self
     }
 
@@ -372,6 +382,7 @@ impl Dispatch for Kadmind {
         }
         let replay = ReplayCache::new();
         let from = client_addr(remote.ip());
+        let peer = HostAddress::from_socket(remote);
         let here = Some(local.ip());
         let authcfg = snapshot(&self.authcfg);
         match handle_kpasswd_from(
@@ -380,7 +391,7 @@ impl Dispatch for Kadmind {
             &self.conf,
             &replay,
             request,
-            &from,
+            (&from, Some(&peer)),
             here,
         ) {
             Ok(reply) => Reply::Send(reply),
@@ -606,6 +617,7 @@ fn run_logged(
         set_thread_kadm5_hook(kadmind.hooks.clone());
     }
     set_thread_admin_log(Some(Arc::clone(&kadmind.log)));
+    set_thread_events(kadmind.events.clone());
     let mut log = AdminLogFwd(Arc::clone(&kadmind.log));
     let serve_limits = net_server::ServeLimits {
         idle_timeout: kadmind.limits.idle_timeout,
@@ -622,6 +634,7 @@ fn run_logged(
         &mut log,
     );
     set_thread_admin_log(None);
+    set_thread_events(None);
     if set_pw {
         clear_thread_pwqual();
     }

@@ -29,6 +29,8 @@ use krb5_log::klog::{self, Severity, os_error_text};
 mod auth_modules;
 #[cfg(feature = "test-hooks")]
 mod host_harness;
+#[cfg(feature = "test-hooks")]
+mod lab_hooks;
 mod write_load;
 
 /// The name used when `argv[0]` has none.
@@ -75,6 +77,8 @@ enum Job {
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
     let progname = progname(argv.first().map(String::as_str));
+    #[cfg(feature = "test-hooks")]
+    let (argv, hooks) = lab_hooks::Hooks::take(&progname, argv);
     let job = parse_args(&progname, &argv);
 
     // The profile first, kdc.conf ahead of krb5.conf; a profile it refuses ends the program.
@@ -141,6 +145,10 @@ fn main() {
             write_load,
         } => write_load,
     };
+    #[cfg(feature = "test-hooks")]
+    if let Some(events) = &hooks.events {
+        store.policy.plugins.register_audit(events.clone());
+    }
     let shared = krb5_kdc::shared_dump(store);
     #[cfg(feature = "test-hooks")]
     if let Some(h) = harness {
@@ -175,6 +183,10 @@ fn main() {
     let load_store = shared.clone();
     let mut kadmind = Kadmind::new(shared, cfg)
         .unwrap_or_else(|e| cannot_start(&progname, &format!("{e} while initializing")));
+    #[cfg(feature = "test-hooks")]
+    if let Some(events) = &hooks.events {
+        kadmind = kadmind.with_events(events.clone());
+    }
     let preauth_lines = {
         let mut g = load_store.write().unwrap_or_else(PoisonError::into_inner);
         let pkinit_failure = g.init_pkinit(&profile);

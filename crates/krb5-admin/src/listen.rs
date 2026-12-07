@@ -5,6 +5,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use crate::Error;
+use crate::events::{AdminEvent, AdminOutcome, AdminService};
 use crate::kprop::is_app_tag;
 use krb5_asn1::{decode, encode};
 use krb5_kdc::{Principal, SharedDump as SharedStore};
@@ -385,7 +386,7 @@ pub(crate) fn handle_kpasswd_from(
     conf: &AcceptorConfig,
     replay: &ReplayCache,
     raw: &[u8],
-    from: &str,
+    (from, peer): (&str, Option<&HostAddress>),
     local: Option<std::net::IpAddr>,
 ) -> Result<Vec<u8>, Error> {
     if raw.len() < 4 {
@@ -441,18 +442,37 @@ pub(crate) fn handle_kpasswd_from(
         }
     };
     let ChangepwAccepted { ok, ac, ap_rep } = accepted;
+    let crealm_bytes = ok.ticket_part.crealm.as_bytes();
+    let ticket_crealm = String::from_utf8_lossy(crealm_bytes).into_owned();
+    let cname = &ok.ticket_part.cname;
+    let client_strict = std::str::from_utf8(crealm_bytes)
+        .ok()
+        .and_then(|cr| cname.try_unparse_with_realm(cr));
+    let client = client_strict
+        .clone()
+        .unwrap_or_else(|| cname.unparse_with_realm_lossy(&ticket_crealm));
+    let op = if ver == RFC3244_VERSION {
+        "setpw"
+    } else {
+        "chpw"
+    };
+    let event = |target: Option<String>, code: u16, refused: Option<AdminOutcome>| {
+        crate::events::send(|| {
+            let facts = (i64::from(code), refused);
+            AdminEvent::new(AdminService::Kpasswd, op, (&client, target), peer, facts)
+        });
+    };
     let mut reply = KpasswdReply {
         ac,
         ap_rep,
         local: local_host_address(local),
     };
     let Ok(user_data) = reply.ac.rd_priv(priv_raw) else {
+        event(None, 2, None);
         let mut body = Vec::from(2u16.to_be_bytes());
         body.extend_from_slice(b"Failed decrypting request");
         return reply.result(&store_realm, &body);
     };
-    let crealm_bytes = ok.ticket_part.crealm.as_bytes();
-    let ticket_crealm = String::from_utf8_lossy(crealm_bytes).into_owned();
     let (targ, targ_realm_bytes, newpass) = if ver == RFC3244_VERSION {
         let decoded = decode::<ChangePasswdData>(&user_data);
         wipe_secret(user_data);
@@ -465,6 +485,7 @@ pub(crate) fn handle_kpasswd_from(
             wipe_octets(cpw.newpasswd);
             (name, realm, newpass)
         } else {
+            event(None, 1, None);
             let mut body = Vec::with_capacity(2 + DECODE_FAIL.len());
             body.extend_from_slice(&1u16.to_be_bytes());
             body.extend_from_slice(DECODE_FAIL.as_bytes());
@@ -478,16 +499,9 @@ pub(crate) fn handle_kpasswd_from(
         )
     };
     let targ_realm = String::from_utf8_lossy(&targ_realm_bytes).into_owned();
-    let cname = &ok.ticket_part.cname;
-    let client_strict = std::str::from_utf8(crealm_bytes)
-        .ok()
-        .and_then(|cr| cname.try_unparse_with_realm(cr));
     let target_strict = std::str::from_utf8(&targ_realm_bytes)
         .ok()
         .and_then(|tr| targ.try_unparse_with_realm(tr));
-    let client = client_strict
-        .clone()
-        .unwrap_or_else(|| cname.unparse_with_realm_lossy(&ticket_crealm));
     let target_unparsed = target_strict
         .clone()
         .unwrap_or_else(|| targ.unparse_with_realm_lossy(&targ_realm));
@@ -499,6 +513,7 @@ pub(crate) fn handle_kpasswd_from(
         (Some(c), None) => authcfg.stack().cpw_name(c, &targ, &targ_realm_bytes),
         (None, _) => self_change && authcfg.stack().self_on(),
     };
+    let mut refused = Some(AdminOutcome::Denied);
     let (code, text, log_err) = if self_change && !ok.ticket_part.flags.initial() {
         (
             7u16,
@@ -512,6 +527,7 @@ pub(crate) fn handle_kpasswd_from(
             "Operation requires ``change-password'' privilege".to_owned(),
         )
     } else if targ_realm_bytes != store_realm.as_bytes() {
+        refused = None;
         (
             2u16,
             UNK_PRINC_PRIV.to_owned(),
@@ -543,6 +559,7 @@ pub(crate) fn handle_kpasswd_from(
             },
         );
         intent.requested = vec![target_unparsed.clone()];
+        intent.peer = peer.cloned();
         intent.keepold = Some(0);
         intent.password = Some(zeroize::Zeroizing::new(newpass.clone()));
         let changed = krb5_kdc::change_password_shared_as(
@@ -555,6 +572,14 @@ pub(crate) fn handle_kpasswd_from(
             &[],
             checks,
         );
+        refused = match &changed {
+            Err(krb5_kdc::Error::Host(
+                krb5_kdc::host::KerberosStoreError::Denied(_)
+                | krb5_kdc::host::KerberosStoreError::Refused(_),
+            )) => Some(AdminOutcome::HostRefused),
+            Err(krb5_kdc::Error::AclDenied) => Some(AdminOutcome::Denied),
+            _ => None,
+        };
         match changed {
             Err(krb5_kdc::Error::Host(krb5_kdc::host::KerberosStoreError::Denied(d))) => (
                 crate::kadm5::kpasswd_result(d.kadm5_code),
@@ -624,6 +649,7 @@ pub(crate) fn handle_kpasswd_from(
         "{log_line}"
     );
     crate::kadmind::admin_syslog_open(krb5_log::klog::Severity::Notice, &log_line);
+    event(Some(target_unparsed), code, refused);
     let mut body = Vec::with_capacity(2 + text.len());
     body.extend_from_slice(&code.to_be_bytes());
     body.extend_from_slice(text.as_bytes());
@@ -761,7 +787,7 @@ mod tests {
             &AcceptorConfig::default(),
             &ReplayCache::new(),
             &req,
-            "127.0.0.1",
+            ("127.0.0.1", None),
             Some(std::net::IpAddr::from([127, 0, 0, 1])),
         )
         .unwrap();
@@ -868,7 +894,7 @@ mod tests {
                 &AcceptorConfig::default(),
                 &ReplayCache::new(),
                 frame,
-                "127.0.0.1",
+                ("127.0.0.1", None),
                 Some(std::net::IpAddr::from([127, 0, 0, 1])),
             )
             .unwrap_err()

@@ -2,21 +2,26 @@
 
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use krb5_admin::{
-    Kadmind, KadmindConfig, KlogAdmin, Listeners, Programs, ServeLimits, Services, Shutdown,
+    AdminEvent, AdminEvents, AdminOutcome, AdminService, Kadmind, KadmindConfig, KlogAdmin,
+    Listeners, Programs, ServeLimits, Services, Shutdown,
 };
-use krb5_asn1::decode;
+use krb5_asn1::{decode, encode};
 use krb5_crypto::{EncryptionType, ProtocolKey};
 use krb5_gss::GssContext;
-use krb5_kdc::SharedDump;
 use krb5_kdc::principals::kadmin_admin;
-use krb5_kdc::testrealm::{TEST_REALM, bootstrap_documented};
-use krb5_protocol::{as_req_sname, pa_enc_timestamp};
-use krb5_types::{KrbError, PrincipalName, ascii, err};
+use krb5_kdc::testrealm::{TEST_REALM, TEST_USER, bootstrap_documented};
+use krb5_kdc::{PrincipalStore, SharedDump};
+use krb5_protocol::{as_req_sname, build_ap_req, build_krb_priv_with_seq, pa_enc_timestamp};
+use krb5_types::{ChangePasswdData, HostAddress, KrbError, PrincipalName, Ticket, ascii, err};
+
+#[path = "common/mod.rs"]
+mod common;
 
 fn test_cfg(acl: krb5_kdc::Acl, services: Services) -> KadmindConfig {
     KadmindConfig {
@@ -43,8 +48,18 @@ fn serving() -> (SocketAddr, SocketAddr, Shutdown, JoinHandle<()>) {
     (kpasswd, rpc, stop, served)
 }
 
-fn serving_with_store() -> (SocketAddr, SocketAddr, SharedDump, Shutdown, JoinHandle<()>) {
+type Served = (SocketAddr, SocketAddr, SharedDump, Shutdown, JoinHandle<()>);
+
+fn serving_with_store() -> Served {
     let (store, acl) = bootstrap_documented().unwrap();
+    serving_store(store, acl, None)
+}
+
+fn serving_store(
+    store: PrincipalStore,
+    acl: krb5_kdc::Acl,
+    events: Option<Arc<dyn AdminEvents>>,
+) -> Served {
     let shared = krb5_kdc::shared_dump(store);
     let served_store = Arc::clone(&shared);
     let kpasswd = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -54,6 +69,9 @@ fn serving_with_store() -> (SocketAddr, SocketAddr, SharedDump, Shutdown, JoinHa
     let flag = stop.clone();
     let served = std::thread::spawn(move || {
         let mut kadmind = Kadmind::new(served_store, test_cfg(acl, Services::DAEMON)).unwrap();
+        if let Some(events) = events {
+            kadmind = kadmind.with_events(events);
+        }
         let listeners =
             Listeners::from_sockets(Vec::new(), vec![kpasswd], vec![rpc], Programs::BOTH);
         kadmind.serve(&listeners, &flag).unwrap();
@@ -235,16 +253,12 @@ fn admin_initiator(store: &SharedDump) -> (GssContext, Vec<u8>, ProtocolKey) {
     (ctx, token, out.session_key)
 }
 
-#[test]
-fn an_auth_error_is_answered_and_the_connection_goes_on() {
-    krb5_config::isolate_test_krb5();
-    let (_, rpc, store, flag, served) = serving_with_store();
-    let (mut ctx, token, session) = admin_initiator(&store);
-    let mut c = connect(rpc);
+fn agss_session(c: &mut TcpStream, store: &SharedDump) -> (GssContext, Vec<u8>, u32) {
+    let (mut ctx, token, session) = admin_initiator(store);
     let init_arg = [4u32.to_be_bytes().as_slice(), &opaque(&token)].concat();
     c.write_all(&record(&agss_call(1, 1, true, &[], None, &init_arg)))
         .unwrap();
-    let body = reply_body(&mut c);
+    let body = reply_body(c);
     let mut r = Words(&body);
     assert_eq!([r.u32(), r.u32(), r.u32(), r.u32()], [1, 1, 0, 0]);
     assert_eq!(r.opaque(), [] as [u8; 0]);
@@ -254,6 +268,15 @@ fn an_auth_error_is_answered_and_the_connection_goes_on() {
     let (tok, isn) = (r.opaque(), r.opaque());
     ctx.process_ap_rep(&tok, &session).unwrap();
     let seq = u32::from_be_bytes(ctx.unwrap(&isn).unwrap().try_into().unwrap());
+    (ctx, handle, seq)
+}
+
+#[test]
+fn an_auth_error_is_answered_and_the_connection_goes_on() {
+    krb5_config::isolate_test_krb5();
+    let (_, rpc, store, flag, served) = serving_with_store();
+    let mut c = connect(rpc);
+    let (mut ctx, handle, seq) = agss_session(&mut c, &store);
     agss_data_call(&mut c, &mut ctx, &handle, 2, 13, seq.wrapping_add(1));
     let mut bad = ctx.wrap_integ(&seq.wrapping_add(3).to_be_bytes()).unwrap();
     *bad.last_mut().unwrap() ^= 1;
@@ -305,4 +328,111 @@ fn agss_data_call(
         "the reply verifier of call {xid}"
     );
     assert_eq!(r.u32(), 0, "call {xid}: SUCCESS");
+}
+
+#[derive(Default)]
+struct Recorded(Mutex<Vec<AdminEvent>>, AtomicBool);
+
+impl AdminEvents for Recorded {
+    fn event(&self, e: &AdminEvent) {
+        self.0.lock().unwrap().push(e.clone());
+        assert!(
+            self.1.swap(true, Ordering::Relaxed),
+            "the first event's sink panics"
+        );
+    }
+}
+
+fn setpw(ticket: Ticket, session: &ProtocolKey, user: &PrincipalName, target: &str) -> Vec<u8> {
+    let ap = build_ap_req(ticket, session, &ascii(TEST_REALM), user).unwrap();
+    let cpw = ChangePasswdData {
+        newpasswd: b"e2-served-pass".to_vec().into(),
+        targname: PrincipalName::new(PrincipalName::NT_PRINCIPAL, [target]),
+        targrealm: ascii(TEST_REALM),
+    };
+    let sealed = build_krb_priv_with_seq(session, &encode(&cpw).unwrap(), None).unwrap();
+    let req = common::encode_setpw(&encode(&ap).unwrap(), &encode(&sealed).unwrap());
+    [
+        u32::try_from(req.len()).unwrap().to_be_bytes().as_slice(),
+        &req,
+    ]
+    .concat()
+}
+
+#[test]
+fn admin_events_carry_the_peer_and_where_a_refusal_was_made() {
+    use AdminOutcome::{Denied, Done};
+    krb5_config::isolate_test_krb5();
+    let (mut store, acl) = bootstrap_documented().unwrap();
+    common::allow_tgs_changepw(&mut store);
+    let user = PrincipalName::new(PrincipalName::NT_PRINCIPAL, [TEST_USER]);
+    let key = store
+        .get_name(&user)
+        .unwrap()
+        .best_key()
+        .unwrap()
+        .key
+        .clone();
+    let tgs = common::changepw_tgs_ticket(&store, &user, &key, 70);
+    let reqs = [
+        setpw(tgs.rep.0.ticket, &tgs.session_key, &user, TEST_USER),
+        {
+            let as_out = common::changepw_as_ticket(&store, &user, &key, 80);
+            setpw(as_out.rep.0.ticket, &as_out.session_key, &user, "admin")
+        },
+        {
+            let as_out = common::changepw_as_ticket(&store, &user, &key, 90);
+            setpw(as_out.rep.0.ticket, &as_out.session_key, &user, TEST_USER)
+        },
+    ];
+    let events = Arc::new(Recorded::default());
+    let (kpasswd, rpc, shared, flag, served) = serving_store(store, acl, Some(events.clone()));
+    for req in reqs {
+        let mut c = connect(kpasswd);
+        c.write_all(&req).unwrap();
+        let mut len = [0u8; 4];
+        c.read_exact(&mut len).unwrap();
+        let mut rep = vec![0u8; usize::try_from(u32::from_be_bytes(len)).unwrap()];
+        c.read_exact(&mut rep).unwrap();
+        assert!(
+            u16::from_be_bytes([rep[4], rep[5]]) > 0,
+            "a full reply, with its AP-REP"
+        );
+    }
+    let mut c = connect(rpc);
+    let (mut ctx, handle, seq) = agss_session(&mut c, &shared);
+    agss_data_call(&mut c, &mut ctx, &handle, 2, 13, seq.wrapping_add(1));
+    stop(&flag, served);
+    let got = events.0.lock().unwrap();
+    let loopback = HostAddress::from_socket(SocketAddr::from(([127, 0, 0, 1], 0)));
+    assert!(
+        got.iter().all(|e| e.peer.as_ref() == Some(&loopback)),
+        "{got:?}"
+    );
+    assert!(!format!("{got:?}").contains("e2-served-pass"));
+    let me = format!("{TEST_USER}@{TEST_REALM}");
+    let seen: Vec<_> = got
+        .iter()
+        .map(|e| {
+            (
+                e.service,
+                e.op,
+                e.client.as_str(),
+                e.target.as_deref(),
+                e.outcome,
+                e.code,
+            )
+        })
+        .collect();
+    let (kpw, kadm5) = (AdminService::Kpasswd, AdminService::Kadm5);
+    let admin = format!("admin@{TEST_REALM}");
+    assert_eq!(
+        seen,
+        [
+            (kpw, "setpw", me.as_str(), Some(me.as_str()), Denied, 7),
+            (kpw, "setpw", &me, Some(admin.as_str()), Denied, 5),
+            (kpw, "setpw", &me, Some(&me), Done, 0),
+            (kadm5, "kadm5_init", &admin, None, Done, 0),
+        ]
+    );
 }

@@ -4,6 +4,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+mod events;
 mod getdate;
 mod kadm5;
 mod kadmin_cli;
@@ -19,6 +20,7 @@ use krb5_protocol::Keytab;
 use krb5_types::PrincipalName;
 use thiserror::Error;
 
+pub use events::{AdminEvent, AdminEvents, AdminOutcome, AdminService};
 pub use getdate::{DateError, get_date_rel, parse_date, parse_interval};
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
@@ -61,7 +63,7 @@ pub fn handle_kpasswd_from(
     from: &str,
     local: Option<std::net::IpAddr>,
 ) -> Result<Vec<u8>, Error> {
-    listen::handle_kpasswd_from(store, authcfg, conf, replay, raw, from, local)
+    listen::handle_kpasswd_from(store, authcfg, conf, replay, raw, (from, None), local)
 }
 
 /// `None` gives `actor` full privileges, as MIT's `kadmin.local`.

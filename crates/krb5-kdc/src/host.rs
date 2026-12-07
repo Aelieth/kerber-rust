@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
 use krb5_crypto::{KeySalt, KeyUsage, ProtocolKey};
+use krb5_types::HostAddress;
 use krb5_types::pac::RpcSid;
 use zeroize::Zeroizing;
 
@@ -151,6 +152,7 @@ pub struct WriteIntent {
     pub keepold: Option<u32>,
     pub keysalts: Vec<KeySalt>,
     pub password: Option<Zeroizing<Vec<u8>>>,
+    pub peer: Option<HostAddress>,
 }
 
 impl WriteIntent {
@@ -164,6 +166,7 @@ impl WriteIntent {
             keepold: None,
             keysalts: Vec::new(),
             password: None,
+            peer: None,
         }
     }
 }
@@ -178,6 +181,7 @@ impl std::fmt::Debug for WriteIntent {
             .field("keepold", &self.keepold)
             .field("keysalts", &self.keysalts)
             .field("password", &self.password.as_ref().map(|_| "<set>"))
+            .field("peer", &self.peer)
             .finish()
     }
 }

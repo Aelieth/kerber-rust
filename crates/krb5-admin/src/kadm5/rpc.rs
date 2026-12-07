@@ -7,6 +7,7 @@ use std::sync::Arc;
 use krb5_kdc::SharedDump as SharedStore;
 use krb5_kdc::net_server::{RpcReply, RpcSession, read_rpc_record_with};
 use krb5_protocol::{AcceptorConfig, ReplayCache};
+use krb5_types::HostAddress;
 use zeroize::Zeroizing;
 
 use super::auth::{Agss, AgssAuth, RpcsecGss, agss_dispatch, handle_rpcsec_gss, svcauth_gssapi};
@@ -106,6 +107,10 @@ impl RpcPeer {
     #[must_use]
     pub fn addr(&self) -> &str {
         &self.addr
+    }
+
+    pub(super) fn host_address(&self) -> Option<HostAddress> {
+        self.remote.map(HostAddress::from_socket)
     }
 
     pub(super) fn remote_inet(&self) -> [u8; 4] {
@@ -326,7 +331,7 @@ pub(super) fn handle_rpc(
             header_end,
             r.rest(),
             rcache,
-            addr,
+            peer,
         );
     }
     let reply_verf = match cred_flavor {
@@ -362,7 +367,7 @@ pub(super) fn handle_rpc(
             proc,
             r.rest(),
             &reply_verf,
-            addr,
+            peer,
         )),
         _ => {
             rpc_log_flavor_refused(iprop, addr, cred_flavor);

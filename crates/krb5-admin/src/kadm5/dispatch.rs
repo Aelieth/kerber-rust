@@ -1,6 +1,8 @@
 use krb5_kdc::host::{Caller as HostCaller, HostPrepared, Operation, WriteIntent};
 use krb5_kdc::{KDB_LOCKDOWN_KEYS, SharedDump as SharedStore};
-use krb5_types::PrincipalName;
+use krb5_types::{HostAddress, PrincipalName};
+
+use crate::events::AdminOutcome;
 
 use super::auth_plugin::Kadm5AuthConfig;
 use super::codes::{
@@ -57,6 +59,7 @@ pub(super) fn kadm5_or_iprop(
         iprop_resync,
         ..
     } = ctx;
+    crate::events::take_refused();
     if proc == 0 {
         return Ok(Vec::new());
     }
@@ -69,7 +72,8 @@ pub(super) fn kadm5_or_iprop(
         }
         return dispatch_iprop(store, authcfg, iprop_resync, who, proc, args);
     }
-    dispatch_kadm5_ticket(store, authcfg, who.client, proc, args, initial, changepw)
+    let ticket = (initial, changepw, who.peer.as_ref());
+    dispatch_kadm5_ticket(store, authcfg, who.client, proc, args, ticket)
 }
 
 fn write_store(
@@ -103,6 +107,7 @@ struct Who<'a> {
     actor: &'a str,
     initial: bool,
     changepw: bool,
+    peer: Option<&'a HostAddress>,
 }
 
 impl Who<'_> {
@@ -127,6 +132,7 @@ impl Who<'_> {
                 },
             );
             intent.requested = requested;
+            intent.peer = self.peer.cloned();
             fill(&mut intent);
             intent
         })
@@ -150,6 +156,7 @@ impl Who<'_> {
             },
         );
         intent.requested = vec![named(name, realm)];
+        intent.peer = self.peer.cloned();
         fill(&mut intent);
         (intent, None)
     }
@@ -264,9 +271,13 @@ pub(super) fn store_code(proc: u32, e: &krb5_kdc::Error) -> u32 {
         krb5_kdc::Error::Db { text, .. } if text == krb5_kdc::XDR_FAILURE => KADM5_XDR_FAILURE,
         // MIT: `translate_ldap_error` (plugins/kdb/ldap/libkdb_ldap/ldap_err.c:131-150)
         krb5_kdc::Error::Host(krb5_kdc::host::KerberosStoreError::Refused(_)) => {
+            crate::events::mark_refused(AdminOutcome::HostRefused);
             KRB5_KDB_CONSTRAINT_VIOLATION
         }
-        krb5_kdc::Error::Host(krb5_kdc::host::KerberosStoreError::Denied(d)) => d.kadm5_code,
+        krb5_kdc::Error::Host(krb5_kdc::host::KerberosStoreError::Denied(d)) => {
+            crate::events::mark_refused(AdminOutcome::HostRefused);
+            d.kadm5_code
+        }
         krb5_kdc::Error::Host(krb5_kdc::host::KerberosStoreError::Failed(_))
         | krb5_kdc::Error::Record(_) => KRB5_KDB_ACCESS_ERROR,
         krb5_kdc::Error::Host(krb5_kdc::host::KerberosStoreError::NotReady(_)) => {
@@ -334,7 +345,7 @@ pub(super) fn dispatch_kadm5(
     args: &[u8],
 ) -> Result<Vec<u8>, Error> {
     let authcfg = Kadm5AuthConfig::from_acl(acl.clone());
-    dispatch_kadm5_ticket(store, &authcfg, actor, proc, args, true, false)
+    dispatch_kadm5_ticket(store, &authcfg, actor, proc, args, (true, false, None))
 }
 
 // MIT: `modify_principal_2_svc` (server_stubs.c:630-644)
@@ -345,8 +356,7 @@ pub(super) fn dispatch_kadm5_ticket(
     actor: &str,
     proc: u32,
     args: &[u8],
-    initial: bool,
-    changepw: bool,
+    (initial, changepw, peer): (bool, bool, Option<&HostAddress>),
 ) -> Result<Vec<u8>, Error> {
     clear_prefetch();
     let defrealm = default_realm(store);
@@ -356,6 +366,7 @@ pub(super) fn dispatch_kadm5_ticket(
         actor,
         initial,
         changepw,
+        peer,
     };
     match proc {
         INIT => Ok(generic_ret(API_V2, 0)),
@@ -378,7 +389,7 @@ pub(super) fn dispatch_kadm5_ticket(
                 Err(rep) => return Ok(rep),
             };
             if changepw_not_self(changepw, actor, &name, &req) || !stack.getprinc(actor, &p.id()) {
-                return Ok(generic_ret(API_V2, KADM5_AUTH_GET));
+                return Ok(refused(API_V2, KADM5_AUTH_GET));
             }
             tracing::debug!(
                 event = krb5_log::events::ADMIN,
@@ -393,7 +404,7 @@ pub(super) fn dispatch_kadm5_ticket(
         }
         GET_PRINCS => {
             if changepw || !stack.listprincs(actor) {
-                return Ok(generic_ret(API_V2, KADM5_AUTH_LIST));
+                return Ok(refused(API_V2, KADM5_AUTH_LIST));
             }
             let expr = parse_gprincs(args)?;
             let g = match read_store(store, proc, API_V2) {
@@ -410,7 +421,7 @@ pub(super) fn dispatch_kadm5_ticket(
             let (name, prealm) = parse_one_princ(args)?;
             let req = req_realm(&prealm, &defrealm);
             if changepw || !acl_id(&name, &req).is_some_and(|t| stack.delprinc(actor, &t)) {
-                return Ok(generic_ret(API_V2, KADM5_AUTH_DELETE));
+                return Ok(refused(API_V2, KADM5_AUTH_DELETE));
             }
             let declared = match who.declare(
                 proc,
@@ -437,7 +448,7 @@ pub(super) fn dispatch_kadm5_ticket(
             if g.get_in_realm(&name, &req)
                 .is_some_and(|p| p.attributes & KDB_LOCKDOWN_KEYS != 0)
             {
-                return Ok(generic_ret(API_V2, KADM5_AUTH_DELETE));
+                return Ok(refused(API_V2, KADM5_AUTH_DELETE));
             }
             // MIT: `delete_principal_2_svc` (kadmin/server/server_stubs.c:586-595)
             if g.get_in_realm(&name, &req).is_none() {
@@ -455,7 +466,7 @@ pub(super) fn dispatch_kadm5_ticket(
                 let (cid, target) = (p.id(), canon(p));
                 let (authorized, rss) = stack.modprinc(actor, &cid);
                 if changepw || !authorized {
-                    return Err(generic_ret(API_V2, KADM5_AUTH_MODIFY));
+                    return Err(refused(API_V2, KADM5_AUTH_MODIFY));
                 }
                 // MIT: `auth_restrict` (kadmin/server/auth.c:267-304)
                 let (mask, fields) = impose_request_restrictions(&rss, mask, fields.clone());
@@ -464,7 +475,7 @@ pub(super) fn dispatch_kadm5_ticket(
                     && g.get_in_realm(&name, &req)
                         .is_some_and(|p| p.attributes & KDB_LOCKDOWN_KEYS != 0)
                 {
-                    return Err(generic_ret(API_V2, KADM5_AUTH_MODIFY));
+                    return Err(refused(API_V2, KADM5_AUTH_MODIFY));
                 }
                 if let Some(code) = modify_princ_mask_err(mask, fields.policy.as_deref()) {
                     return Err(generic_ret(API_V2, code));
@@ -555,7 +566,7 @@ pub(super) fn dispatch_kadm5_ticket(
             let (authorized, rss) = acl_id(&c.name, &req)
                 .map_or((false, Vec::new()), |tid| stack.addprinc(actor, &tid));
             if changepw || !authorized {
-                return Ok(generic_ret(API_V2, KADM5_AUTH_ADD));
+                return Ok(refused(API_V2, KADM5_AUTH_ADD));
             }
             for rs in &rss {
                 rs.impose(&mut c.ent, krb5_types::unix_now());
@@ -672,7 +683,7 @@ pub(super) fn dispatch_kadm5_ticket(
             // ACL: delete on src, add on dest, no restrictions.
             let ids = acl_id(&old, &old_req).zip(acl_id(&new, &new_req));
             if changepw || !ids.is_some_and(|(o, n)| stack.renprinc(actor, &o, &n)) {
-                return Ok(generic_ret(API_V2, KADM5_AUTH_INSUFFICIENT));
+                return Ok(refused(API_V2, KADM5_AUTH_INSUFFICIENT));
             }
             let declared = match who.declare(
                 proc,
@@ -695,7 +706,7 @@ pub(super) fn dispatch_kadm5_ticket(
                 Err(rep) => return Ok(rep),
             };
             if src.attributes & KDB_LOCKDOWN_KEYS != 0 {
-                return Ok(generic_ret(API_V2, KADM5_AUTH_DELETE));
+                return Ok(refused(API_V2, KADM5_AUTH_DELETE));
             }
             if g.get_in_realm(&new, &new_req)
                 .is_some_and(|t| t.check_kadm_data().is_ok())
@@ -725,14 +736,14 @@ pub(super) fn dispatch_kadm5_ticket(
                 let (cid, lockdown) = (p.id(), p.attributes & KDB_LOCKDOWN_KEYS != 0);
                 let target = canon(p);
                 if lockdown {
-                    return Err(generic_ret(API_V2, KADM5_AUTH_CHANGEPW));
+                    return Err(refused(API_V2, KADM5_AUTH_CHANGEPW));
                 }
                 let self_change = is_self_id(actor, &cid);
                 if (changepw && !self_change) || !stack.cpw(actor, &cid) {
-                    return Err(generic_ret(API_V2, KADM5_AUTH_CHANGEPW));
+                    return Err(refused(API_V2, KADM5_AUTH_CHANGEPW));
                 }
                 if self_change && !initial {
-                    return Err(generic_ret(API_V2, KADM5_AUTH_INITIAL));
+                    return Err(refused(API_V2, KADM5_AUTH_INITIAL));
                 }
                 if self_change && let Err(e) = g.check_min_life_in(&name, &req) {
                     return Err(generic_ret(API_V2, kadm5_code(proc, &Error::from(e))));
@@ -811,7 +822,7 @@ pub(super) fn dispatch_kadm5_ticket(
         CREATE_POLICY => {
             let (api, mut pol, mask) = parse_policy_arg(args)?;
             if changepw || !stack.addpol(actor, &pol.name) {
-                return Ok(generic_ret(api, KADM5_AUTH_ADD));
+                return Ok(refused(api, KADM5_AUTH_ADD));
             }
             if let Some(code) = policy_mask_err(mask, true) {
                 return Ok(generic_ret(api, code));
@@ -866,7 +877,7 @@ pub(super) fn dispatch_kadm5_ticket(
         DELETE_POLICY => {
             let (api, name) = parse_policy_name(args)?;
             if changepw || !stack.delpol(actor, &name) {
-                return Ok(generic_ret(api, KADM5_AUTH_DELETE));
+                return Ok(refused(api, KADM5_AUTH_DELETE));
             }
             let declared = match who.declare(
                 proc,
@@ -899,7 +910,7 @@ pub(super) fn dispatch_kadm5_ticket(
         MODIFY_POLICY => {
             let (api, rec, mask) = parse_policy_arg(args)?;
             if changepw || !stack.modpol(actor, &rec.name) {
-                return Ok(generic_ret(api, KADM5_AUTH_MODIFY));
+                return Ok(refused(api, KADM5_AUTH_MODIFY));
             }
             if let Some(code) = policy_name_err(&rec.name) {
                 return Ok(generic_ret(api, code));
@@ -955,7 +966,7 @@ pub(super) fn dispatch_kadm5_ticket(
             if (changepw && own_pol.as_deref() != Some(name.as_str()))
                 || !stack.getpol(actor, &name, own_pol.as_deref())
             {
-                return Ok(generic_ret(api, KADM5_AUTH_GET));
+                return Ok(refused(api, KADM5_AUTH_GET));
             }
             match g.policies().get(&name) {
                 Some(p) => Ok(encode_policy(api, p)),
@@ -965,7 +976,7 @@ pub(super) fn dispatch_kadm5_ticket(
         GET_POLS => {
             let (api, expr) = parse_gpols(args);
             if changepw || !stack.listpols(actor) {
-                return Ok(generic_ret(api, KADM5_AUTH_LIST));
+                return Ok(refused(api, KADM5_AUTH_LIST));
             }
             let g = match read_store(store, proc, api) {
                 Ok(g) => g,
@@ -990,10 +1001,10 @@ pub(super) fn dispatch_kadm5_ticket(
                 let (cid, target) = (p.id(), canon(p));
                 let self_change = is_self_id(actor, &cid);
                 if (changepw && !self_change) || !stack.chrand(actor, &cid) {
-                    return Err(generic_ret(API_V2, KADM5_AUTH_CHANGEPW));
+                    return Err(refused(API_V2, KADM5_AUTH_CHANGEPW));
                 }
                 if self_change && !initial {
-                    return Err(generic_ret(API_V2, KADM5_AUTH_INITIAL));
+                    return Err(refused(API_V2, KADM5_AUTH_INITIAL));
                 }
                 if self_change && let Err(e) = g.check_min_life_in(&name, &req) {
                     return Err(generic_ret(API_V2, kadm5_code(proc, &Error::from(e))));
@@ -1054,10 +1065,10 @@ pub(super) fn dispatch_kadm5_ticket(
                 Err(rep) => return Ok(rep),
             };
             if changepw || !stack.extract(actor, &p.id()) {
-                return Ok(generic_ret(api, KADM5_AUTH_EXTRACT));
+                return Ok(refused(api, KADM5_AUTH_EXTRACT));
             }
             if p.attributes & KDB_LOCKDOWN_KEYS != 0 || p.host_owned() {
-                return Ok(generic_ret(api, KADM5_AUTH_EXTRACT));
+                return Ok(refused(api, KADM5_AUTH_EXTRACT));
             }
             tracing::debug!(
                 event = krb5_log::events::ADMIN,
@@ -1074,7 +1085,7 @@ pub(super) fn dispatch_kadm5_ticket(
             let checks = |g: &krb5_kdc::PrincipalStore| -> Result<(), Vec<u8>> {
                 let cid = prefetch(g, &name, &req, api)?.id();
                 if changepw || !stack.purgekeys(actor, &cid) {
-                    return Err(generic_ret(api, KADM5_AUTH_MODIFY));
+                    return Err(refused(api, KADM5_AUTH_MODIFY));
                 }
                 Ok(())
             };
@@ -1132,10 +1143,10 @@ pub(super) fn dispatch_kadm5_ticket(
             let checks = |g: &krb5_kdc::PrincipalStore| -> Result<(), Vec<u8>> {
                 let target = prefetch(g, &name, &req, api)?;
                 if target.attributes & KDB_LOCKDOWN_KEYS != 0 {
-                    return Err(generic_ret(api, KADM5_AUTH_SETKEY));
+                    return Err(refused(api, KADM5_AUTH_SETKEY));
                 }
                 if changepw || !stack.setkey(actor, &target.id()) {
-                    return Err(generic_ret(api, KADM5_AUTH_SETKEY));
+                    return Err(refused(api, KADM5_AUTH_SETKEY));
                 }
                 Ok(())
             };
@@ -1187,7 +1198,7 @@ pub(super) fn dispatch_kadm5_ticket(
             };
             let cid = target.id();
             if changepw || !stack.getstrs(actor, &cid) {
-                return Ok(generic_ret(api, KADM5_AUTH_GET));
+                return Ok(refused(api, KADM5_AUTH_GET));
             }
             match g.get_strings_in(&name, &req) {
                 Ok(attrs) => Ok(encode_gstrings(api, &attrs)),
@@ -1200,7 +1211,7 @@ pub(super) fn dispatch_kadm5_ticket(
             let checks = |g: &krb5_kdc::PrincipalStore| -> Result<(), Vec<u8>> {
                 let cid = prefetch(g, &name, &req, api)?.id();
                 if changepw || !stack.setstr(actor, &cid) {
-                    return Err(generic_ret(api, KADM5_AUTH_MODIFY));
+                    return Err(refused(api, KADM5_AUTH_MODIFY));
                 }
                 if key.is_empty() {
                     return Err(generic_ret(api, KADM5_FAILURE));
@@ -1246,7 +1257,7 @@ pub(super) fn dispatch_kadm5_ticket(
             // No lockdown check, as MIT.
             let ids = acl_id(&alias, &alias_req).zip(acl_id(&target, &target_req));
             if changepw || !ids.is_some_and(|(a, t)| stack.addalias(actor, &a, &t)) {
-                return Ok(generic_ret(API_V2, KADM5_AUTH_INSUFFICIENT));
+                return Ok(refused(API_V2, KADM5_AUTH_INSUFFICIENT));
             }
             let declared = match who.declare(
                 proc,
@@ -1307,7 +1318,10 @@ fn setkey3_tuples(keys: &mut [krb5_kdc::KeyEntry], ks: &[(i32, i32)]) -> bool {
 
 pub(super) fn kadm5_code(proc: u32, e: &Error) -> u32 {
     let s = match e {
-        Error::AclDenied | Error::KpropUnauthorized(_) => return auth_code_for(proc),
+        Error::AclDenied | Error::KpropUnauthorized(_) => {
+            crate::events::mark_refused(AdminOutcome::Denied);
+            return auth_code_for(proc);
+        }
         Error::NotFound => return KADM5_UNK_PRINC,
         Error::PassTooSoon { .. } => return KADM5_PASS_TOOSOON,
         Error::GarbageArgs | Error::ProcUnavail | Error::Reported => return KADM5_FAILURE,
@@ -1352,6 +1366,11 @@ pub(super) fn kadm5_code(proc: u32, e: &Error) -> u32 {
     } else {
         KADM5_FAILURE
     }
+}
+
+fn refused(api: u32, code: u32) -> Vec<u8> {
+    crate::events::mark_refused(AdminOutcome::Denied);
+    generic_ret(api, code)
 }
 
 pub(super) fn generic_ret(api: u32, code: u32) -> Vec<u8> {

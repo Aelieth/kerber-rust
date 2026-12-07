@@ -68,8 +68,9 @@ pub(super) fn handle_rpcsec_gss(
     header_end: usize,
     args: &[u8],
     rcache: &ReplayCache,
-    addr: &str,
+    peer: &RpcPeer,
 ) -> Result<Vec<u8>, Error> {
+    let addr = peer.addr();
     let RpcCtx {
         store,
         expected_realm,
@@ -210,7 +211,7 @@ pub(super) fn handle_rpcsec_gss(
                 iprop,
                 &mic,
                 gcred.seq_num,
-                addr,
+                peer,
             ))
         }
         RPG_DESTROY => {
@@ -287,8 +288,9 @@ fn rpcsec_dispatch(
     iprop: bool,
     mic: &[u8],
     seq: u32,
-    addr: &str,
+    peer: &RpcPeer,
 ) -> Vec<u8> {
+    let addr = peer.addr();
     let RpcCtx { expected_realm, .. } = ctx;
     let Some(actor) = gd.ctx.client.clone() else {
         return rpc_reply_weakauth(xid);
@@ -318,6 +320,7 @@ fn rpcsec_dispatch(
         service: &service,
         addr,
         flavor: FLAVOR_GSS,
+        peer: peer.host_address(),
     };
     let result = Zeroizing::new(
         match kadm5_or_iprop(
@@ -692,8 +695,9 @@ pub(super) fn agss_dispatch(
     proc: u32,
     args: &[u8],
     reply_verf: &[u8],
-    addr: &str,
+    peer: &RpcPeer,
 ) -> Vec<u8> {
+    let addr = peer.addr();
     let RpcCtx { expected_realm, .. } = ctx;
     let seq = st.seq;
     let Some(gctx) = st.ctx.as_mut() else {
@@ -723,6 +727,7 @@ pub(super) fn agss_dispatch(
         service: &service,
         addr,
         flavor: FLAVOR_AUTH_GSSAPI,
+        peer: peer.host_address(),
     };
     let result = Zeroizing::new(
         match kadm5_or_iprop(
