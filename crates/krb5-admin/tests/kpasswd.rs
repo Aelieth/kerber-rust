@@ -33,7 +33,7 @@ fn kpasswd_answer(
         conf,
         replay,
         raw,
-        "127.0.0.1",
+        ("127.0.0.1", true),
         Some(std::net::IpAddr::from([127, 0, 0, 1])),
     )
 }

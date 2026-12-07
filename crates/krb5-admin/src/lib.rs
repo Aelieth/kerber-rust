@@ -60,10 +60,10 @@ pub fn handle_kpasswd_from(
     conf: &krb5_protocol::AcceptorConfig,
     replay: &krb5_protocol::ReplayCache,
     raw: &[u8],
-    from: &str,
+    (from, udp): (&str, bool),
     local: Option<std::net::IpAddr>,
 ) -> Result<Vec<u8>, Error> {
-    listen::handle_kpasswd_from(store, authcfg, conf, replay, raw, (from, None, true), local)
+    listen::handle_kpasswd_from(store, authcfg, conf, replay, raw, (from, None, udp), local)
 }
 
 /// `None` gives `actor` full privileges, as MIT's `kadmin.local`.

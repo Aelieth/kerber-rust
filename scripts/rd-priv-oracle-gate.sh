@@ -7,8 +7,9 @@
 # Second leg: kadmind's kpasswd acceptor (RFC 3244, kadmin/changepw). `rd-sweep kpasswd` writes the
 # cases as kpasswd requests for a realm built here; MIT's acceptor calls (`rd-priv-oracle kpasswd`:
 # krb5_rd_req naming kadmin/changepw against the KDB: keytab, krb5_mk_rep, krb5_rd_priv with no address)
-# and the Rust acceptor (`rd-sweep judge-explicit`) answer each, both in the container, so both see the
-# same host addresses. Red on any request answered otherwise than MIT (read, AP-REQ refused, KRB-PRIV refused).
+# and the Rust acceptor (`rd-sweep judge-explicit`, over TCP and UDP) answer each, both in the container, so both
+# see the same host addresses. Red on any request answered otherwise than MIT (read, AP-REQ refused, KRB-PRIV
+# refused), or over UDP otherwise than over TCP, where an AP-REQ that doesn't decode must go unanswered.
 # Third leg: kadmind's GSS acceptor over the same database (accept_sec_context.c kg_accept_krb5: krb5_rd_req
 # against the KDB: keytab). `rd-sweep kadmind` writes AP-REQs for the services a `ktadd -norandkey` keytab holds
 # (kadmin/admin, kadmin/changepw, kadmin/history, a host), sealed in each of their keys, at the wrong kvno and
@@ -141,7 +142,9 @@ if ! docker exec "$NAME" sh -c '/tmp/rd-sweep judge-explicit /tmp/kp-frames.tsv 
     log "rd.priv.oracle" "error" ",\"error\":\"kpasswd: $(tail -1 "$OUT/kp-judge.txt")\""
     exit 1
 fi
+docker cp "$NAME":/tmp/kp-judge.txt "$OUT/kp-judge.txt"
 KP_OK="$(grep -c "${TAB}0$" "$OUT/kp-mit.tsv" || true)"
+KP_UDP_DROPS="$(grep -c '^UDP-DROP' "$OUT/kp-judge.txt" || true)"
 
 # kadmind's GSS acceptor, in the same realm. kadmin/admin and kadmin/changepw exist in a database `kdb5_util
 # create` made; kadmin/history (kadmind makes it when a policy keeps history) and a host service join them, and
@@ -186,5 +189,5 @@ if ! docker exec "$NAME" sh -c '/tmp/rd-sweep judge-kdb /tmp/ka-cases.tsv /tmp/k
 fi
 docker cp "$NAME":/tmp/ka-judge.txt "$OUT/ka-judge.txt"
 KA_OK="$(awk -F"$TAB" '$2 == "0"' "$OUT/ka-mit.tsv" | wc -l | tr -d ' ')"
-log "rd.priv.oracle" "ok" ",\"cases\":$CASES,\"mit_accepts\":$MIT_OK,\"rust_parts\":0,\"order_cases\":$ORDER,\"order_rust_parts\":0,\"kpasswd_cases\":$KP_CASES,\"kpasswd_mit_accepts\":$KP_OK,\"kpasswd_rust_parts\":0,\"kadmind_cases\":$KA_CASES,\"kadmind_mit_accepts\":$KA_OK,\"kadmind_rust_parts\":0"
+log "rd.priv.oracle" "ok" ",\"cases\":$CASES,\"mit_accepts\":$MIT_OK,\"rust_parts\":0,\"order_cases\":$ORDER,\"order_rust_parts\":0,\"kpasswd_cases\":$KP_CASES,\"kpasswd_mit_accepts\":$KP_OK,\"kpasswd_rust_parts\":0,\"kpasswd_udp_drops\":$KP_UDP_DROPS,\"kadmind_cases\":$KA_CASES,\"kadmind_mit_accepts\":$KA_OK,\"kadmind_rust_parts\":0"
 exit 0
