@@ -351,6 +351,9 @@ pub struct AuditState {
     pub tkt_renewed: i32,
     pub tkt_validated: i32,
     pub lockout: Option<LockoutMark>,
+    pub error_code: Option<i32>,
+    pub ticket_client: Option<PrincipalName>,
+    pub ticket_client_realm: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -888,6 +891,7 @@ fn as_failure(
     state.stage = AUTHN_REQ_CL;
     state.status = Some(status.to_string());
     state.lockout = take_lockout_mark();
+    state.error_code = (code != 0).then_some(code);
     each_audit(store, |module| module.as_req(code == 0, &state));
     clear_req_id();
 }
@@ -906,7 +910,8 @@ fn tgs_success(
     seed_tgs_req(store, req, sender);
     let body = &req.0.req_body;
     let realm = realm_str(&body.realm);
-    let client = tgs_error_client(store, req, &realm);
+    let header = header_client(store, req, &realm);
+    let client = tgs_error_client(header.as_ref());
     let server = facts
         .sprinc
         .clone()
@@ -950,6 +955,7 @@ fn tgs_success(
     state.status = Some("ISSUE".into());
     state.tkt_out_id = Some(make_tkt_id(ticket.enc_part.cipher.as_ref()));
     state.tkt_in_id = tgs_header_tkt_id(req);
+    (state.ticket_client, state.ticket_client_realm) = header.unzip();
     // 1 if the bit is set, 2 if it is clear, 0 when unused.
     state.tkt_renewed = if body.kdc_options.bit(flag_bit::RENEW) {
         1
@@ -979,7 +985,8 @@ fn tgs_failure(
     seed_tgs_req(store, req, sender);
     let body = &req.0.req_body;
     let realm = realm_str(&body.realm);
-    let client = tgs_error_client(store, req, &realm);
+    let header = header_client(store, req, &realm);
+    let client = tgs_error_client(header.as_ref());
     let server = facts
         .sprinc
         .clone()
@@ -1032,6 +1039,8 @@ fn tgs_failure(
     state.stage = facts.stage.max(AUTHN_REQ_CL);
     state.status = Some(status.to_string());
     state.tkt_in_id = tgs_header_tkt_id(req);
+    state.error_code = Some(code);
+    (state.ticket_client, state.ticket_client_realm) = header.unzip();
     tgs_s4u_events(store, &state, &facts, false);
     each_audit(store, |audit| audit.tgs_req(false, &state));
     clear_req_id();
@@ -1138,6 +1147,9 @@ fn base_state(
         tkt_renewed: 0,
         tkt_validated: 0,
         lockout: None,
+        error_code: None,
+        ticket_client: None,
+        ticket_client_realm: None,
     }
 }
 
@@ -1194,19 +1206,28 @@ fn header_enc_part(store: &dyn PrincipalRead, req: &TgsReq) -> Option<EncTicketP
         .map(|(part, _, _, _)| part)
 }
 
-fn tgs_error_client(store: &dyn PrincipalRead, req: &TgsReq, realm: &str) -> String {
-    let Some(part) = header_enc_part(store, req) else {
-        return "<unknown client>".into();
-    };
+fn header_client(
+    store: &dyn PrincipalRead,
+    req: &TgsReq,
+    realm: &str,
+) -> Option<(PrincipalName, String)> {
+    let part = header_enc_part(store, req)?;
     // MIT: `unparse_and_limit` (kdc/kdc_log.c:105-109)
     // The logged client uses the header ticket's realm.
     let crealm = realm_str(&part.crealm);
     let realm = if crealm.is_empty() {
-        realm
+        realm.to_owned()
     } else {
-        crealm.as_str()
+        crealm
     };
-    part.cname.unparse_with_realm_lossy(realm)
+    Some((part.cname, realm))
+}
+
+fn tgs_error_client(header: Option<&(PrincipalName, String)>) -> String {
+    header.map_or_else(
+        || "<unknown client>".into(),
+        |(name, realm)| name.unparse_with_realm_lossy(realm),
+    )
 }
 
 // MIT: `log_tgs_req` (kdc/kdc_log.c:153-160)
