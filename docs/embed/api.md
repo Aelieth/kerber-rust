@@ -403,8 +403,9 @@ while the process still has the privilege to bind below 1024 — then serve on t
 the caller's. All three are behind the `daemon` feature, so they are not the embed path.
 
 `Shutdown::new()` with `Shutdown::stop_flag()` is the `AtomicBool` that
-`serve_all_until` polls; `serve_all_with` wakes on its pipe. One `Shutdown` stops
-the KDC loop and `Kadmind::serve` together. `ListenLimits` holds `max_tcp_workers`, `max_tcp_request`,
+`serve_all_until` polls; `serve_all_with` wakes on its pipe. Give the KDC loop and
+`Kadmind::serve` each their own `Shutdown` and trigger both: loops sharing one can drain each
+other's wake. `ListenLimits` holds `max_tcp_workers`, `max_tcp_request`,
 `max_dgram_reply_size`, and `shutdown_poll` (250 ms by default; it must be more
 than zero). The KDC's TCP backlog is 128.
 
